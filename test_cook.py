@@ -5454,3 +5454,447 @@ class TestDubAuditCoverageCommand:
         assert code == 1
         assert report["ok"] is False
         assert "faster-whisper" in report["error"]
+
+
+# ----------------------------------------------------------------------------
+# 2026-11 reflux (Pi creators run): the timestamp that printed ,1000 and made
+# the next reader drop a cue; the width cut that split "睡不着觉" | "了。";
+# space joins inside Chinese; substring dedup eating a spoken line; and the
+# checks that now stand between the pipeline and every review gate.
+# ----------------------------------------------------------------------------
+
+class TestSubtitleTimestampEdgeCases:
+    def test_fmt_ts_carries_milliseconds_into_the_seconds(self):
+        subs = cook._import_subtitles_module()
+        assert subs.fmt_ts(1855.9995) == "00:30:56,000"
+        assert subs.fmt_ts(59.9996) == "00:01:00,000"
+        assert subs.fmt_ts(3599.9999) == "01:00:00,000"
+        assert subs.fmt_ts(2743.28) == "00:45:43,280"
+        assert subs.fmt_ts(0) == "00:00:00,000"
+
+    def test_fmt_ts_parse_ts_round_trip(self):
+        subs = cook._import_subtitles_module()
+        for ms in range(0, 3_700_000, 997):
+            assert subs.parse_ts(subs.fmt_ts(ms / 1000)) == pytest.approx(ms / 1000)
+
+    def test_parse_ts_reads_the_fraction_as_a_fraction(self):
+        subs = cook._import_subtitles_module()
+        assert subs.parse_ts("00:30:55.1") == pytest.approx(30 * 60 + 55.1)
+        assert subs.parse_ts("0:00:51.100") == pytest.approx(51.1)
+
+    def test_read_srt_names_the_block_on_a_malformed_timing_line(self, tmp_path):
+        subs = cook._import_subtitles_module()
+        p = tmp_path / "bad.srt"
+        p.write_text("1\n00:00:01,000 --> 00:00:02,000\n好\n\n2\nnot a time\n丢\n",
+                     encoding="utf-8")
+        with pytest.raises(ValueError, match="cue 2"):
+            list(subs.read_srt(str(p)))
+
+    def test_read_srt_refuses_four_digit_milliseconds(self, tmp_path):
+        subs = cook._import_subtitles_module()
+        p = tmp_path / "legacy.srt"
+        p.write_text("1\n00:30:55,1000 --> 00:30:56,050\n毕竟我就这么一个程序员，\n",
+                     encoding="utf-8")
+        with pytest.raises(ValueError, match="four-digit"):
+            list(subs.read_srt(str(p)))
+
+    def test_write_srt_output_reads_back_cue_for_cue(self, tmp_path):
+        subs = cook._import_subtitles_module()
+        p = tmp_path / "out.srt"
+        subs.write_srt(str(p), [(0.0, 1.9995, "一"), (1.9995, 1855.9995, "二"), (1855.9995, 2765.009, "三")])
+        assert [(round(s, 3), round(e, 3), t) for s, e, t in subs.read_srt(str(p))] == [
+            (0.0, 2.0, ["一"]), (2.0, 1856.0, ["二"]), (1856.0, 2765.009, ["三"])]
+
+
+class TestCjkJoinsAndSubstringDedup:
+    def _merge_short(self, tmp_path, cues):
+        src, dst = tmp_path / "in.srt", tmp_path / "out.srt"
+        _make_srt(src, cues)
+        cook._run_subs(cook._import_subtitles_module(),
+                       ["merge-short", str(src), str(dst), "--min-dur", "1.2"])
+        return [" ".join(b.split("\n")[2:])
+                for b in dst.read_text(encoding="utf-8").strip().split("\n\n")]
+
+    def test_short_chinese_cue_joins_without_a_gap(self, tmp_path):
+        out = self._merge_short(tmp_path, [
+            (1, "00:00:00,000 --> 00:00:02,000", "而且还是最古怪、"),
+            (2, "00:00:02,000 --> 00:00:02,900", "最离奇的一个时代。"),
+        ])
+        assert out == ["而且还是最古怪、最离奇的一个时代。"]
+
+    def test_latin_neighbour_keeps_its_space(self, tmp_path):
+        out = self._merge_short(tmp_path, [
+            (1, "00:00:00,000 --> 00:00:02,000", "不光是"),
+            (2, "00:00:02,000 --> 00:00:02,900", "Pi。"),
+        ])
+        assert out == ["不光是 Pi。"]
+
+    def test_line_that_is_a_substring_of_its_neighbour_survives(self, tmp_path):
+        out = self._merge_short(tmp_path, [
+            (1, "00:00:00,000 --> 00:00:03,000", "你说这样对不对。"),
+            (2, "00:00:03,000 --> 00:00:03,500", "对。"),
+        ])
+        assert out == ["你说这样对不对。对。"]
+
+    def test_union_absorbs_a_short_chinese_interval_without_a_gap(self):
+        subs = cook._import_subtitles_module()
+        zh = [(0.0, 2.0, ["而且还是最古怪、"]), (2.0, 2.3, ["最离奇的一个时代。"])]
+        en = [(0.0, 2.3, ["the weirdest time."])]
+        out, _kept = subs._merge_by_timestamp(en, zh)
+        assert out == [(0.0, 2.3, "而且还是最古怪、最离奇的一个时代。\nthe weirdest time.")]
+
+
+class TestShortenKeepsAShortOverrunSentence:
+    _HEAD = "所以这就是……我反正已经不会再因为 AI 这个东西而睡不着觉了。"
+    _WHOLE = _HEAD + "我不在乎了。该见的，我都已经见得够多了。"
+
+    def test_sentence_two_units_over_the_limit_is_not_cut(self):
+        subs = cook._import_subtitles_module()
+        assert subs.wlen(self._HEAD) == 60   # two past the limit, inside the 64 band
+        assert subs.pack_zh(subs.split_zh(self._HEAD, 56), 56) == [self._HEAD]
+
+    def test_whole_line_splits_at_its_sentence_ends(self, tmp_path):
+        pieces = _shorten_cue_texts(tmp_path, self._WHOLE, max_zh=56)
+        assert pieces == [self._HEAD, "我不在乎了。该见的，我都已经见得够多了。"]
+
+    def test_sentence_past_the_band_is_still_cut(self):
+        subs = cook._import_subtitles_module()
+        text = "我" * 40 + "。"   # 82 wide, no clause punctuation
+        pieces = subs.pack_zh(subs.split_zh(text, 56), 56)
+        assert len(pieces) >= 2 and "".join(pieces) == text
+
+
+def _t(sec: float) -> str:
+    return f"00:{int(sec // 60):02d}:{sec % 60:06.3f}".replace(".", ",")
+
+
+def _srt(path: Path, blocks) -> None:
+    """blocks: [(start, end, [lines])] in seconds."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out = [f"{i}\n{_t(s)} --> {_t(e)}\n" + "\n".join(lines) for i, (s, e, lines) in enumerate(blocks, 1)]
+    path.write_text("\n\n".join(out) + "\n", encoding="utf-8")
+
+
+def _vs():
+    return cook._import_stage_module("subtitle", "verify_subs.py", "cook_stages_verify_subs")
+
+
+def _clean_release(root: Path, zh_lines: list[str], en_lines: list[str], dub: bool = False) -> dict:
+    """Sources == merged == bilingual (pairwise), cloud copies == merged."""
+    def blocks(lines):
+        return [(i * 2.0, i * 2.0 + 2.0, [l]) for i, l in enumerate(lines)]
+    zh, en = blocks(zh_lines), blocks(en_lines)
+    bi = [(s, e, z + x) for (s, e, z), (_, _, x) in zip(zh, en)]
+    if dub:
+        full = root / "dubbed" / "_full"
+        _srt(full / "dubbing.srt", zh)
+        _srt(root / "transcript" / "video.en.full.srt", en)
+        _srt(full / "dubbing.merged.srt", zh)
+        _srt(full / "dubbing.en.merged.srt", en)
+        _srt(full / "dubbing.bilingual.srt", bi)
+        _srt(root / "cloud-srt" / "zh.dub.srt", zh)
+        _srt(root / "cloud-srt" / "en.dub.srt", en)
+    else:
+        t = root / "transcript"
+        _srt(t / "video.zh.srt", zh)
+        _srt(t / "video.en.srt", en)
+        _srt(t / "video.zh.merged.srt", zh)
+        _srt(t / "video.en.merged.srt", en)
+        _srt(root / "subtitle" / "video.bilingual.srt", bi)
+        _srt(root / "cloud-srt" / "zh.srt", zh)
+        _srt(root / "cloud-srt" / "en.srt", en)
+    return {"zh": zh, "en": en, "bi": bi}
+
+
+class TestVerifySubs:
+    ZH = ["我反正已经不会再因为 AI 这个东西而睡不着觉了。", "该见的，我都已经见得够多了。"]
+    EN = ["I'm not sleepless because of AI anymore.", "I've seen enough."]
+
+    def _check(self, root, **kw):
+        return _vs().check(root, "video", **kw)
+
+    def test_clean_release_passes(self, tmp_path):
+        root = tmp_path / "v"
+        _clean_release(root, self.ZH, self.EN)
+        r = self._check(root, video_seconds=10.0)
+        assert r["ok"] is True and r["issues"] == []
+        assert r["cues"] == {"bilingual": 2, "zh_merged": 2, "en_merged": 2}
+
+    def test_dropped_merged_cue_fails_conservation(self, tmp_path):
+        root = tmp_path / "v"
+        rel = _clean_release(root, self.ZH, self.EN)
+        _srt(root / "transcript" / "video.zh.merged.srt", rel["zh"][:1])
+        _srt(root / "cloud-srt" / "zh.srt", rel["zh"][:1])
+        r = self._check(root)
+        assert [i["check"] for i in r["issues"]] == ["conservation"]
+        assert "见得够多了" in r["issues"][0]["detail"]
+
+    def test_merged_cue_missing_from_the_bilingual_stream_fails_order(self, tmp_path):
+        root = tmp_path / "v"
+        rel = _clean_release(root, self.ZH, self.EN)
+        _srt(root / "subtitle" / "video.bilingual.srt", rel["bi"][:1])
+        r = self._check(root)
+        assert {i["check"] for i in r["issues"]} == {"order"}
+
+    def test_four_digit_millisecond_timestamp_is_named(self, tmp_path):
+        root = tmp_path / "v"
+        _clean_release(root, self.ZH, self.EN)
+        p = root / "transcript" / "video.zh.merged.srt"
+        p.write_text(p.read_text(encoding="utf-8").replace("00:00:02,000", "00:00:02,1000", 1),
+                     encoding="utf-8")
+        r = self._check(root)
+        ts = [i for i in r["issues"] if i["check"] == "timestamp"]
+        assert len(ts) == 1 and "1000" in ts[0]["detail"] and r["ok"] is False
+
+    def _split_release(self, root, src_zh, pieces, src_en, en_pieces):
+        zh_m = [(i * 2.0, i * 2.0 + 2.0, [p]) for i, p in enumerate(pieces)]
+        en_m = [(i * 4.0, i * 4.0 + 4.0, [p]) for i, p in enumerate(en_pieces)]
+        en_for = [en_pieces[0]] * (len(pieces) - 1) + [en_pieces[-1]]
+        bi = [(s, e, [p, x]) for (s, e, _), p, x in zip(zh_m, pieces, en_for)]
+        _clean_release(root, src_zh, src_en)
+        t = root / "transcript"
+        _srt(t / "video.zh.merged.srt", zh_m)
+        _srt(t / "video.en.merged.srt", en_m)
+        _srt(root / "subtitle" / "video.bilingual.srt", bi)
+        _srt(root / "cloud-srt" / "zh.srt", zh_m)
+        _srt(root / "cloud-srt" / "en.srt", en_m)
+
+    def test_final_particle_cut_onto_the_next_cue_fails(self, tmp_path):
+        root = tmp_path / "v"
+        head = "所以这就是……我反正已经不会再因为 AI 这个东西而睡不着觉了"
+        self._split_release(root, [head + "了。", "我不在乎了。"], [head, "了。", "我不在乎了。"],
+                            ["So that's the... I'm not sleepless.", "I don't care."],
+                            ["So that's the... I'm not sleepless.", "I don't care."])
+        r = self._check(root)
+        assert [i["check"] for i in r["issues"]] == ["split_word"]
+        assert "leaves an orphan" in r["issues"][0]["detail"]
+
+    def test_cue_ending_on_a_connective_with_no_object_fails(self, tmp_path):
+        root = tmp_path / "v"
+        self._split_release(root, ["因为这里面太多靠对系统里流什么数据。"],
+                            ["因为这里面太多靠", "对系统里流什么数据。"],
+                            ["because it relies on the data."], ["because it relies on the data."])
+        r = self._check(root)
+        assert [i["check"] for i in r["issues"]] == ["split_word"]
+        assert "with no object" in r["issues"][0]["detail"]
+
+    def test_other_mid_line_cuts_are_listed_not_failed(self, tmp_path):
+        root = tmp_path / "v"
+        self._split_release(root, ["不过我靠提升服务质量。"], ["不过我", "靠提升服务质量。"],
+                            ["but I rely on quality."], ["but I rely on quality."])
+        r = self._check(root)
+        assert r["ok"] is True and r["midline_cuts"] == [1]
+
+    def test_true_duplicate_cue_fails(self, tmp_path):
+        root = tmp_path / "v"
+        rel = _clean_release(root, self.ZH, self.EN)
+        s, e, lines = rel["bi"][-1]
+        _srt(root / "subtitle" / "video.bilingual.srt", rel["bi"] + [(e, e + 2.0, lines)])
+        r = self._check(root)
+        assert {i["check"] for i in r["issues"]} == {"duplicate"}
+
+    def test_wide_line_fails(self, tmp_path):
+        root = tmp_path / "v"
+        _clean_release(root, ["我" * 33], ["wide."])
+        r = self._check(root)
+        assert {i["check"] for i in r["issues"]} == {"width"}
+
+    def test_cloud_copy_drift_fails(self, tmp_path):
+        root = tmp_path / "v"
+        rel = _clean_release(root, self.ZH, self.EN)
+        _srt(root / "cloud-srt" / "zh.srt", rel["zh"][:1] + [(4.0, 6.0, ["改过的。"])])
+        r = self._check(root)
+        assert {i["check"] for i in r["issues"]} == {"cloud_copy"}
+
+    def test_dub_mode_reads_the_dub_files(self, tmp_path):
+        root = tmp_path / "v"
+        r = self._check(root, dub=True)
+        assert r["ok"] is False and len(r["missing"]) == 7
+        assert any(m.endswith("dubbing.srt") for m in r["missing"])
+        _clean_release(root, self.ZH, self.EN, dub=True)
+        assert self._check(root, dub=True)["ok"] is True
+
+    def test_cli_emits_json_and_exit_code(self, tmp_path):
+        root = tmp_path / "v"
+        _clean_release(root, self.ZH, self.EN)
+        report, code = _run_cook_cmd(["verify-subs", str(root), "video"])
+        assert code == 0 and report["ok"] is True and report["mode"] == "bilingual"
+        _srt(root / "subtitle" / "video.bilingual.srt", [])
+        report, code = _run_cook_cmd(["verify-subs", str(root), "video"])
+        assert code == 1 and report["ok"] is False
+
+
+def _wav(path: Path, seconds: float) -> None:
+    import contextlib
+    import wave
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(wave.open(str(path), "wb")) as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * int(seconds * 16000))
+
+
+def _cf():
+    return cook._import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit")
+
+
+class TestCheckFit:
+    def _root(self, tmp_path, durations: dict[int, float]):
+        root = tmp_path / "v"
+        _make_srt(root / "transcript" / "video.en.full.srt", [
+            (1, "00:00:00,000 --> 00:00:09,000", "one"),
+            (2, "00:00:10,000 --> 00:00:19,000", "two"),
+            (3, "00:00:20,000 --> 00:00:29,000", "three")])
+        for i, d in durations.items():
+            _wav(root / "dubbed" / "_full" / "_segments" / f"sent_{i:04d}.wav", d)
+        return root
+
+    def test_windows_run_to_the_next_cue_start(self):
+        assert _cf().windows([0.0, 10.0, 20.0], 30.0) == [10.0, 10.0, 10.0]
+        assert _cf().windows([0.0, 10.0], 12.5) == [10.0, 2.5]
+
+    def test_take_over_the_ceiling_is_named(self, tmp_path):
+        r = _cf().check(self._root(tmp_path, {1: 9.5, 2: 11.3, 3: 4.0}), "video", 30.0)
+        assert [c["cue"] for c in r["compressed"]] == [2]
+        assert r["over"] == [{"cue": 2, "start": 10.0, "audio": 11.3, "window": 10.0, "factor": 1.13}]
+        assert r["ok"] is False
+
+    def test_mild_compression_passes_under_the_ceiling(self, tmp_path):
+        r = _cf().check(self._root(tmp_path, {1: 9.5, 2: 10.5, 3: 4.0}), "video", 30.0)
+        assert r["ok"] is True and [c["cue"] for c in r["compressed"]] == [2]
+
+    def test_missing_take_is_reported(self, tmp_path):
+        r = _cf().check(self._root(tmp_path, {1: 9.5}), "video", 30.0)
+        assert r["missing"] == [2, 3] and r["ok"] is False
+
+    def test_cli_emits_json_and_exit_code(self, tmp_path, monkeypatch):
+        root = self._root(tmp_path, {1: 9.5, 2: 11.3, 3: 4.0})
+        (root / "raw").mkdir()
+        (root / "raw" / "video.raw.mp4").write_bytes(b"x")
+        monkeypatch.setattr(cook, "_ffprobe_duration", lambda p: 30.0)
+        report, code = _run_cook_cmd(["dub", "check-fit", str(root), "video"])
+        assert code == 1 and report["ok"] is False and report["over"][0]["cue"] == 2
+        report, code = _run_cook_cmd(["dub", "check-fit", str(root), "video", "--max-factor", "1.2"])
+        assert code == 0 and report["ok"] is True
+
+
+def _vt():
+    return cook._import_stage_module("dub", "verify_takes.py", "cook_stages_dub_verify_takes")
+
+
+class TestVerifyTakes:
+    def test_similarity_ignores_punctuation_and_case(self):
+        assert _vt().similarity("我反正，已经睡不着觉了。", "我反正已经睡不着觉了") == 1.0
+
+    def test_take_that_repeats_its_first_half_scores_low(self):
+        assert _vt().similarity("这一点毫无疑问我想就这些了",
+                                "这一点毫无疑问这一点毫无疑问我想就这些了") < 0.85
+
+    def test_check_names_the_low_take(self, tmp_path, monkeypatch):
+        root = tmp_path / "v"
+        _make_translations(root / "transcript" / "translations_dub.txt",
+                           ["这一点毫无疑问我想就这些了", "该见的我都已经见得够多了"])
+        for i in (1, 2):
+            _wav(root / "dubbed" / "_full" / "_segments" / f"sent_{i:04d}.wav", 0.5)
+        heard = {1: "这一点毫无疑问这一点毫无疑问我想就这些了", 2: "该见的我都已经见得够多了"}
+
+        class _FakeModel:
+            def __init__(self, *a, **k):
+                pass
+
+            def transcribe(self, path, **k):
+                i = int(Path(path).stem.split("_")[1])
+                return [type("S", (), {"text": heard[i]})()], None
+
+        monkeypatch.setitem(sys.modules, "faster_whisper",
+                            type("M", (), {"WhisperModel": _FakeModel})())
+        r = _vt().check(root, threshold=0.85, log=lambda m: None)
+        assert r["ok"] is False and [x["cue"] for x in r["low"]] == [1] and r["checked"] == 2
+
+    def test_pairing_refuses_a_count_mismatch(self, tmp_path):
+        root = tmp_path / "v"
+        _make_translations(root / "transcript" / "translations_dub.txt", ["一", "二"])
+        _wav(root / "dubbed" / "_full" / "_segments" / "sent_0001.wav", 0.5)
+        with pytest.raises(ValueError, match="pair 1:1"):
+            _vt().pair_takes(root)
+
+
+def _bm():
+    return cook._import_stage_module("dub", "build_merge.py", "cook_stages_dub_build_merge")
+
+
+class TestPlanMergeSpeakers:
+    def _root(self, tmp_path, speakers=None):
+        root = tmp_path / "v"
+        _make_srt(root / "transcript" / "video.en.full.srt", [
+            (1, "00:00:00,000 --> 00:00:00,800", "Yeah."),
+            (2, "00:00:01,000 --> 00:00:01,800", "Right."),
+            (3, "00:00:02,000 --> 00:00:02,800", "Okay.")])
+        _make_translations(root / "transcript" / "translations_dub.txt", ["对。", "是啊。", "好吧。"])
+        if speakers:
+            _make_translations(root / "dubbed" / "_reference" / "speakers.txt", speakers)
+        return root
+
+    def _run(self, root):
+        return _bm().run(root, "video", log=lambda m: None)
+
+    def _en_cues(self, root):
+        return [b.split("\n")[2] for b in
+                (root / "transcript" / "video.en.full.srt").read_text(encoding="utf-8").strip().split("\n\n")]
+
+    def test_without_a_speaker_map_everything_merges(self, tmp_path):
+        root = self._root(tmp_path)
+        self._run(root)
+        assert self._en_cues(root) == ["Yeah. Right. Okay."]
+
+    def test_a_group_never_spans_two_speakers(self, tmp_path):
+        root = self._root(tmp_path, ["A", "B", "A"])
+        self._run(root)
+        assert self._en_cues(root) == ["Yeah.", "Right.", "Okay."]
+        assert (root / "dubbed" / "_reference" / "speakers.txt").read_text(encoding="utf-8") == "A\nB\nA\n"
+        assert (root / "dubbed" / "_reference" / "speakers.txt.v1").is_file()
+
+    def test_same_speaker_neighbours_still_merge_and_the_map_follows(self, tmp_path):
+        root = self._root(tmp_path, ["A", "A", "B"])
+        self._run(root)
+        assert self._en_cues(root) == ["Yeah. Right.", "Okay."]
+        assert (root / "dubbed" / "_reference" / "speakers.txt").read_text(encoding="utf-8") == "A\nB\n"
+
+    def test_misaligned_speaker_map_is_ignored_with_a_note(self, tmp_path):
+        root = self._root(tmp_path, ["A", "B"])
+        notes = []
+        _bm().run(root, "video", log=notes.append)
+        assert self._en_cues(root) == ["Yeah. Right. Okay."]
+        assert any("ignored" in n for n in notes)
+
+
+class TestVerifyShipmentDubStageAndExtras:
+    def _full(self, tmp_path):
+        root = tmp_path / "author" / "video"
+        helper = TestVerifyShipment()
+        for rel in ["raw/video.raw.mp4", "raw/video.source.json", "raw/video.jpg",
+                    "transcript/video.audio.wav", "transcript/video.en.srt", "transcript/video.zh.srt",
+                    "transcript/asr-fixes.md", "subtitle/video.bilingual.srt", "subtitle/video.bilingual.ass",
+                    "cloud-srt/zh.srt", "cloud-srt/en.srt", "cooked/video.cooked.mp4",
+                    "cooked/video.upload.md", "cooked/cover.jpg", "README.md",
+                    "cooked/video.dubbed.mp4", "cloud-srt/zh.dub.srt", "cloud-srt/en.dub.srt"]:
+            helper._touch(root / rel)
+        return root, helper
+
+    def test_dub_stage_is_asked_for_by_name(self, tmp_path):
+        root, helper = self._full(tmp_path)
+        report = helper._run(root)
+        assert report["ok"] is True and not any("dub" in p for p in report["present"])
+        report = helper._run(root, stage="dub")
+        assert report["ok"] is True and len(report["present"]) == 3
+        (root / "cloud-srt" / "zh.dub.srt").unlink()
+        report = helper._run(root, stage="dub")
+        assert report["ok"] is False and report["missing"] == ["cloud-srt\\zh.dub.srt"]
+
+    def test_extra_video_in_cooked_is_an_issue(self, tmp_path):
+        root, helper = self._full(tmp_path)
+        helper._touch(root / "cooked" / "_作废_old.cooked.bar.mp4")
+        report = helper._run(root)
+        assert report["ok"] is False
+        assert any("_作废_old.cooked.bar.mp4" in i for i in report["issues"])

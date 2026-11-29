@@ -91,21 +91,35 @@ def wlen(s):
 
 # ---------- SRT parsing ----------
 
+_TS_RE = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d{1,4})")
+
+
 def parse_ts(tc: str) -> float:
-    m = re.match(r"(\d+):(\d+):(\d+),(\d+)", tc.strip())
-    h, mn, s, ms = map(int, m.groups())
-    return h * 3600 + mn * 60 + s + ms / 1000
+    """SRT timestamp to seconds. One to four fractional digits are accepted
+    under either separator and read as a fraction of a second (`.1000` is
+    100 ms; the old 3-digit-only pattern read it as 1000 ms)."""
+    m = _TS_RE.fullmatch(tc.strip())
+    if not m:
+        raise ValueError(f"bad SRT timestamp: {tc!r}")
+    h, mn, s, frac = m.groups()
+    return int(h) * 3600 + int(mn) * 60 + int(s) + int(frac) / 10 ** len(frac)
 
 
 def fmt_ts(ts: float) -> str:
-    h = int(ts // 3600)
-    m = int((ts % 3600) // 60)
-    s = ts % 60
-    return f"{h:02d}:{m:02d}:{int(s):02d},{int(round((s - int(s)) * 1000)):03d}"
+    """Seconds to HH:MM:SS,mmm in integer milliseconds, so a fractional part
+    that rounds up to 1000 ms carries into the seconds. The float form
+    printed 00:30:55,1000 for 1855.9995 and the next reader dropped the cue."""
+    ms = int(round(ts * 1000))
+    h, rem = divmod(ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
 def read_srt(path: str):
-    """Yield (index, start, end, [text_lines])."""
+    """Yield (start, end, [text_lines]). A block whose timing line is not two
+    well-formed timestamps raises and names the block: skipping it removed
+    a whole cue with no other signal (a 4-digit-ms start time)."""
     with open(path, encoding="utf-8") as f:
         raw = f.read()
     raw = raw.replace("\r\n", "\n").replace("\r", "\n")
@@ -114,10 +128,13 @@ def read_srt(path: str):
         if len(lines) < 3:
             continue
         tc = lines[1]
-        m = re.match(r"(\d\d:\d\d:\d\d,\d\d\d)\s*-->\s*(\d\d:\d\d:\d\d,\d\d\d)", tc)
+        m = re.match(r"(\d+:\d\d:\d\d)([,.])(\d{1,4})\s*-->\s*(\d+:\d\d:\d\d)([,.])(\d{1,4})(?=\s|$)", tc.strip())
         if not m:
-            continue
-        yield parse_ts(m.group(1)), parse_ts(m.group(2)), lines[2:]
+            raise ValueError(f"{path}: cue {lines[0]} has a malformed timing line: {tc!r}")
+        if len(m.group(3)) == 4 or len(m.group(6)) == 4:
+            raise ValueError(f"{path}: cue {lines[0]} has a four-digit millisecond field: {tc!r}")
+        yield (parse_ts(m.group(1) + m.group(2) + m.group(3)),
+               parse_ts(m.group(4) + m.group(5) + m.group(6)), lines[2:])
 
 
 def write_srt(path: str, cues):
@@ -140,12 +157,27 @@ def _is_punct_only(t: str) -> bool:
     return bool(t) and not re.search(r"[A-Za-z0-9\u4e00-\u9fff]", t)
 
 
+def _join_sep(left: str, right: str) -> str:
+    """Separator between two cue texts merged onto one line. Chinese takes
+    none: a half-width space between two full-width characters renders as a
+    visible gap on screen. A space goes in only where a side meets an ASCII
+    word character."""
+    if not left or not right:
+        return ""
+    if ord(left[-1]) > 127 and ord(right[0]) > 127:
+        return ""
+    return " "
+
+
 def _merge_pass(cues, min_dur, max_len=0, width_aware=False):
     """Single pass: absorb any cue whose duration < min_dur or whose text is
     punctuation-only into a neighbour. Prefers the previous cue; if max_len > 0
     and merging into the previous would overflow it, tries the next cue
     instead; if both overflow, leaves the short cue standalone (it carries
-    real content that can't be dropped). When width_aware=True, uses wlen()."""
+    real content that can't be dropped). When width_aware=True, uses wlen().
+    A short cue is dropped as a repeat only when its text equals its
+    neighbour's exactly: a substring test also swallowed real lines (a spoken
+    "对。" after a line that happened to contain 对)."""
     mlen = wlen if width_aware else len
     out = []
     i = 0
@@ -157,8 +189,8 @@ def _merge_pass(cues, min_dur, max_len=0, width_aware=False):
         absorb = dur < min_dur or _is_punct_only(text)
         if out and absorb:
             ps, pe, pt = out[-1]
-            sep = "" if _is_punct_only(text) or _is_punct_only(pt) else " "
-            candidate = (pt + sep + text).strip() if (text and text not in pt) else pt
+            sep = "" if _is_punct_only(text) or _is_punct_only(pt) else _join_sep(pt, text)
+            candidate = (pt + sep + text).strip() if (text and text != pt) else pt
             if max_len and mlen(candidate) > max_len and not _is_punct_only(text):
                 out.append([s, e, text])  # keep standalone, will try backward merge below
             else:
@@ -174,8 +206,8 @@ def _merge_pass(cues, min_dur, max_len=0, width_aware=False):
             if dur >= min_dur and not _is_punct_only(text):
                 continue
             ns, ne, nt = out[j + 1]
-            sep = "" if _is_punct_only(text) or _is_punct_only(nt) else " "
-            candidate = (text + sep + nt).strip() if (text and text not in nt) else nt
+            sep = "" if _is_punct_only(text) or _is_punct_only(nt) else _join_sep(text, nt)
+            candidate = (text + sep + nt).strip() if (text and text != nt) else nt
             if mlen(candidate) <= max_len:
                 out[j] = (s, ne, candidate)
                 del out[j + 1]
@@ -274,7 +306,7 @@ def _merge_by_timestamp(en_cues, zh_cues):
             new_z, new_x = pz, px
             fit = True
             if z and z not in pz and not z_continues:
-                cand = (pz + " " + z).strip() if pz else z
+                cand = (pz + _join_sep(pz, z) + z).strip() if pz else z
                 if wlen(cand) <= _ZH_ABSORB_CEIL:    # width-aware overflow guard
                     new_z = cand
                 else:
@@ -568,6 +600,11 @@ def pack(parts, limit):
 # cross the 64 ceiling (= 56 x 1.15, the documented ZH review band).
 _WB_MAX_OVERSHOOT = 8
 
+# Sentence-ending punctuation. A clause that ends here and fits the legal
+# band (limit + overshoot) is a complete sentence and stays whole: the width
+# cut below once split "睡不着觉了。" before its final particle.
+_SENT_END = "。！？；…”’」』）)"
+
 _jieba = None          # cached module after first successful import
 _jieba_missing = False # latched once the degradation warning has fired
 
@@ -644,6 +681,8 @@ def pack_zh(parts, limit):
             chunks.append(buf)
             buf = ""
         while wlen(p) > limit:
+            if wlen(p) <= limit + _WB_MAX_OVERSHOOT and p.rstrip()[-1:] in _SENT_END:
+                break  # complete sentence inside the legal band: no cut
             # comma-first: a clause boundary beats the width cut
             ccut = _last_comma_cut(p, limit, width_two=True)
             if ccut >= 2:
