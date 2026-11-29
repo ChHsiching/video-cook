@@ -5992,3 +5992,255 @@ class TestScanReferenceCli:
         root.mkdir()
         report, code, _cmd = self._run(monkeypatch, ["dub", "scan-reference", str(root), "video"])
         assert code == 1 and "vocals.wav" in report["error"]
+
+
+def _np():
+    return pytest.importorskip("numpy")
+
+
+def _video_root(tmp_path: Path, cooked: str = "video.cooked.bar.mp4", raw_h: int = 1080) -> Path:
+    root = tmp_path / "v"
+    for rel in ("raw/video.raw.mp4", f"cooked/{cooked}"):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+    return root
+
+
+class TestVerifyBurn:
+    def _mod(self):
+        return cook._import_stage_module("subtitle", "verify_burn.py", "cook_stages_verify_burn_t")
+
+    def test_sample_times_spread_over_the_video(self):
+        assert self._mod().sample_times(100.0, 4) == [12.5, 37.5, 62.5, 87.5]
+
+    def test_identical_pictures_pass_and_an_ink_block_fails(self):
+        np = _np()
+        vb = self._mod()
+        raw = np.zeros((100, 100), np.uint8)
+        assert vb.compare_picture(raw, raw, 100)["ok"] is True
+        cooked = raw.copy()
+        cooked[10:40, 10:40] = 255          # a subtitle block rendered into the picture
+        r = vb.compare_picture(raw, cooked, 100)
+        assert r["ok"] is False and r["strong"] == 900
+
+    def test_bottom_bar_pass_and_duration_drift_fails(self, tmp_path, monkeypatch):
+        np = _np()
+        vb = self._mod()
+        root = _video_root(tmp_path)
+        probes = {root / "raw" / "video.raw.mp4": {"width": "1920", "height": "1080", "nb_frames": "300",
+                                                   "r_frame_rate": "30/1", "duration": "10.000"},
+                  root / "cooked" / "video.cooked.bar.mp4": {"width": "1920", "height": "1300", "nb_frames": "300",
+                                                            "r_frame_rate": "30/1", "duration": "10.000"}}
+        monkeypatch.setattr(vb, "_probe", lambda p: probes[p])
+        monkeypatch.setattr(vb, "frame_gray", lambda p, t, w, h: np.zeros((h, w), np.uint8))
+        r = vb.check(root, "video")
+        assert r["ok"] is True and r["bar_px"] == 220 and r["picture_compared"] is True and len(r["frames"]) == 14
+        probes[root / "cooked" / "video.cooked.bar.mp4"]["duration"] = "10.900"
+        r = vb.check(root, "video")
+        assert r["ok"] is False and any("duration" in i for i in r["issues"])
+
+    def test_overlay_mode_skips_the_picture_comparison(self, tmp_path, monkeypatch):
+        np = _np()
+        vb = self._mod()
+        root = _video_root(tmp_path, cooked="video.cooked.mp4")
+        probe = {"width": "1920", "height": "1080", "nb_frames": "300", "r_frame_rate": "30/1", "duration": "10.000"}
+        monkeypatch.setattr(vb, "_probe", lambda p: probe)
+        calls = []
+        monkeypatch.setattr(vb, "frame_gray", lambda *a: calls.append(a) or np.zeros((1080, 1920), np.uint8))
+        r = vb.check(root, "video")
+        assert r["ok"] is True and r["mode"] == "overlay" and r["picture_compared"] is False and calls == []
+
+    def test_cli_emits_json_and_exit_code(self, tmp_path):
+        root = _video_root(tmp_path)
+
+        class _Stub:
+            def check(self, root, name, dub=False, samples=14):
+                return {"ok": not dub, "mode": "dub" if dub else "bilingual", "issues": ["x"] if dub else []}
+
+        monkeypatch = pytest.MonkeyPatch()
+        try:
+            monkeypatch.setattr(cook, "_import_stage_module", lambda *a: _Stub())
+            report, code = _run_cook_cmd(["verify-burn", str(root), "video"])
+            assert code == 0 and report["ok"] is True
+            report, code = _run_cook_cmd(["verify-burn", str(root), "video", "--dub"])
+            assert code == 1 and report["issues"] == ["x"]
+        finally:
+            monkeypatch.undo()
+
+
+def _strip_with_bands(np, Image, bands=((15, 40), (60, 90)), x=(100, 900)):
+    img = Image.new("L", (1120, 128), 0)
+    px = img.load()
+    for y0, y1 in bands:
+        for y in range(y0, y1):
+            for x_ in range(x[0], x[1]):
+                px[x_, y] = 255
+    return img.convert("RGB")
+
+
+class TestReviewSheets:
+    def _mod(self):
+        pytest.importorskip("PIL")
+        return cook._import_stage_module("subtitle", "review_sheets.py", "cook_stages_review_sheets_t")
+
+    def _two_lines(self):
+        return ["我反正已经睡不着觉了。", "I'm not sleepless anymore."]
+
+    def test_layout_rules(self):
+        rs = self._mod()
+        ok = rs.layout_issue(self._two_lines(), [[15, 40], [60, 90]], (100, 900), True, 128)
+        assert ok is None
+        three = rs.layout_issue(self._two_lines(), [[15, 30], [32, 40], [60, 90]], (100, 900), True, 128)
+        assert three is None                         # English wrapped to two lines
+        four = rs.layout_issue(self._two_lines(), [[15, 30], [32, 40], [60, 75], [78, 90]], (100, 900), True, 128)
+        assert four and "4 ink bands" in four and "folded" in four
+        one = rs.layout_issue(self._two_lines(), [[60, 90]], (100, 900), False, 128)
+        assert one and "1 ink bands" in one and "did not render" in one
+        edge = rs.layout_issue(self._two_lines(), [[2, 40], [60, 90]], (100, 900), True, 128)
+        assert edge and "top edge" in edge
+        wide = rs.layout_issue(self._two_lines(), [[15, 40], [60, 90]], (10, 1100), True, 128)
+        assert wide and "margins" in wide
+        assert rs.layout_issue(self._two_lines(), [], None, False, 128) == "no ink on the bar"
+
+    def test_ink_bands_merge_runs_close_together(self):
+        np = _np()
+        rs = self._mod()
+        strip = np.zeros((128, 1120), np.uint8)
+        strip[15:25] = 255
+        strip[27:40] = 255          # two pixels gap: same text line
+        strip[60:90] = 255
+        bands, x_range, zh_slot = rs.ink_bands(strip)
+        assert bands == [[15, 39], [60, 89]] and x_range[0] == 0 and zh_slot is True
+
+    def test_make_cuts_sheets_and_reports_layout(self, tmp_path, monkeypatch):
+        np = _np()
+        from PIL import Image
+        rs = self._mod()
+        root = _video_root(tmp_path)
+        srt = root / "subtitle" / "video.bilingual.srt"
+        _make_srt(srt, [(i + 1, f"00:00:{i * 2:02d},000 --> 00:00:{i * 2 + 2:02d},000", "中文。\nEnglish.") for i in range(12)])
+        monkeypatch.setattr(rs, "video_geometry", lambda p: (1920, 1300))
+        strips = [_strip_with_bands(np, Image) for _ in range(11)] + [_strip_with_bands(np, Image, bands=((2, 30), (60, 90)))]
+        monkeypatch.setattr(rs, "bar_strip", lambda *a: strips.pop(0))
+        r = rs.make(root, "video", out=tmp_path / "sheets")
+        assert r["ok"] is False and r["sheets"] == 2 and r["cues"] == 12
+        assert r["kinds"] == {"both": 12, "en_only": 0, "zh_only": 0}
+        assert r["issues"] == [{"cue": 12, "problem": "ink 2 rows from the top edge"}]
+        assert sorted(p.name for p in (tmp_path / "sheets").glob("sheet_*.jpg")) == ["sheet_01.jpg", "sheet_02.jpg"]
+
+    def test_cli_reports_missing_files(self, tmp_path):
+        root = tmp_path / "v"
+        root.mkdir()
+        report, code = _run_cook_cmd(["review-sheets", str(root), "video"])
+        assert code == 1 and report["missing"]
+
+    def test_cli_stub(self, tmp_path):
+        root = _video_root(tmp_path)
+
+        class _Stub:
+            def make(self, root, name, dub=False, out=None):
+                return {"ok": True, "sheets": 3, "issues": []}
+
+        monkeypatch = pytest.MonkeyPatch()
+        try:
+            monkeypatch.setattr(cook, "_import_stage_module", lambda *a: _Stub())
+            report, code = _run_cook_cmd(["review-sheets", str(root), "video", "--out", str(tmp_path / "o")])
+            assert code == 0 and report["sheets"] == 3
+        finally:
+            monkeypatch.undo()
+
+
+class TestVerifyPlacement:
+    def _root(self, tmp_path):
+        root = tmp_path / "v"
+        (root / "cooked").mkdir(parents=True)
+        (root / "cooked" / "video.dubbed.mp4").write_bytes(b"x")
+        _make_srt(root / "transcript" / "video.en.full.srt", [
+            (1, "00:00:00,000 --> 00:00:02,000", "one"), (2, "00:00:04,000 --> 00:00:06,000", "two"),
+            (3, "00:00:08,000 --> 00:00:10,000", "three")])
+        _make_translations(root / "transcript" / "translations_dub.txt", ["一。", "二。", "三。"])
+        return root
+
+    def test_measures_each_sampled_cue_from_its_own_start(self, tmp_path, monkeypatch):
+        np = _np()
+        vp = cook._import_stage_module("dub", "verify_placement.py", "cook_stages_dub_verify_placement_t")
+        root = self._root(tmp_path)
+        starts = {1: 0.05, 2: 0.50, 3: 0.20}      # first-word time inside each cut
+
+        class _W:
+            def __init__(self, s):
+                self.start = s
+                self.word = "一"
+
+        class _Seg:
+            def __init__(self, s):
+                self.words = [_W(s)]
+
+        class _Model:
+            def __init__(self, *a, **k):
+                pass
+
+            def transcribe(self, path, **k):
+                return [_Seg(starts[int(Path(path).stem[1:])])], None
+
+        import importlib.machinery
+        import types
+        sf = types.ModuleType("soundfile")
+        sf.read = lambda p, dtype=None: (np.zeros(16000 * 12, np.float32), 16000)
+        sf.write = lambda *a, **k: None
+        sf.__spec__ = importlib.machinery.ModuleSpec("soundfile", None)
+        fw = types.ModuleType("faster_whisper")
+        fw.WhisperModel = _Model
+        fw.__spec__ = importlib.machinery.ModuleSpec("faster_whisper", None)
+        monkeypatch.setitem(sys.modules, "soundfile", sf)
+        monkeypatch.setitem(sys.modules, "faster_whisper", fw)
+        monkeypatch.setattr(vp, "extract_audio", lambda video, dst: None)
+        r = vp.check(root, "video", 12.0, every=2, log=lambda m: None)
+        assert r["ok"] is True and r["checked"] == 2          # cues 1 and 3 (every 2nd)
+        starts[2] = 0.9
+        r = vp.check(root, "video", 12.0, every=2, cues=[2], log=lambda m: None)
+        assert r["ok"] is False and r["late"] == [{"cue": 2, "offset": 0.9}] and r["checked"] == 3
+
+    def test_cli_stub(self, tmp_path):
+        root = self._root(tmp_path)
+        (root / "raw").mkdir()
+        (root / "raw" / "video.raw.mp4").write_bytes(b"x")
+
+        class _Stub:
+            def check(self, root, name, video_seconds, every, cues, log):
+                return {"ok": False, "late": [{"cue": 4, "offset": 0.5}], "silent": []}
+
+        monkeypatch = pytest.MonkeyPatch()
+        try:
+            monkeypatch.setattr(cook, "_import_stage_module", lambda *a: _Stub())
+            monkeypatch.setattr(cook, "_ffprobe_duration", lambda p: 12.0)
+            report, code = _run_cook_cmd(["dub", "verify-placement", str(root), "video"])
+            assert code == 1 and report["late"][0]["cue"] == 4
+        finally:
+            monkeypatch.undo()
+
+
+class TestInvalidate:
+    def test_drops_the_named_cues_take_and_chunks_only(self, tmp_path):
+        cf = cook._import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit_t")
+        root = tmp_path / "v"
+        for rel in ("_segments/sent_0001.wav", "_segments/sent_0002.wav", "_segments_fitted/sent_0002.wav",
+                    "_chunkcache/c0002_00.wav", "_chunkcache/c0002_01.wav", "_chunkcache/c0003_00.wav"):
+            p = root / "dubbed" / "_full" / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+        assert cf.drop_takes(root, [2, 9]) == [2]
+        full = root / "dubbed" / "_full"
+        assert (full / "_segments" / "sent_0001.wav").is_file() and (full / "_chunkcache" / "c0003_00.wav").is_file()
+        assert not (full / "_segments" / "sent_0002.wav").exists()
+        assert not (full / "_segments_fitted" / "sent_0002.wav").exists()
+        assert not any((full / "_chunkcache").glob("c0002_*.wav"))
+
+    def test_cli(self, tmp_path):
+        root = tmp_path / "v"
+        p = root / "dubbed" / "_full" / "_segments" / "sent_0007.wav"
+        p.parent.mkdir(parents=True)
+        p.write_bytes(b"x")
+        report, code = _run_cook_cmd(["dub", "invalidate", str(root), "video", "--cues", "7"])
+        assert code == 0 and report["dropped"] == [7] and not p.exists()

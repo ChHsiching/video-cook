@@ -79,3 +79,25 @@ def check(root: Path, name: str, video_seconds: float, max_factor: float = DEFAU
         "over": over,
         "missing": missing,
     }
+
+
+def drop_takes(root: Path, cues: list[int]) -> list[int]:
+    """Delete the cached audio of the given cues so synth makes them again:
+    the take itself in both caches and its chunk files. The cache is keyed by
+    cue number and blind to text, so a line edited after its take exists keeps
+    the old audio until the take is deleted. Returns the cues that had audio."""
+    full = root / "dubbed" / "_full"
+    dropped = []
+    for i in cues:
+        hit = False
+        for folder in (full / "_segments", full / "_segments_fitted"):
+            wav = folder / f"sent_{i:04d}.wav"
+            if wav.is_file():
+                wav.unlink()
+                hit = True
+        for chunk in (full / "_chunkcache").glob(f"c{i:04d}_*.wav"):
+            chunk.unlink()
+            hit = True
+        if hit:
+            dropped.append(i)
+    return dropped

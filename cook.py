@@ -1947,6 +1947,53 @@ def cmd_verify_subs(args: argparse.Namespace) -> None:
 
 
 # ============================================================================
+# Subcommands: verify-burn / review-sheets — the burned video's mechanical
+# checks (picture integrity; review contact sheets with a layout check)
+# ============================================================================
+
+def _need_modules(stage: str, names: list[str]) -> None:
+    import importlib.util
+    missing = [n for n in names if importlib.util.find_spec(n) is None]
+    if missing:
+        _die(f"{' and '.join(missing)} not installed — {stage} needs them. "
+             "Run: pip install video-cook[review]", obj={"stage": stage})
+
+
+def cmd_verify_burn(args: argparse.Namespace) -> None:
+    """Compare the burned video with the raw: duration, frame count and rate,
+    and in bottom-bar mode the picture area pixel by pixel at sampled instants
+    (re-encode noise passes; a misplaced bar or subtitle ink fails). `--dub`
+    checks `cooked/<name>.dubbed.mp4`."""
+    _need_modules("verify-burn", ["numpy"])
+    root = _video_dir(args.output_root)
+    vb = _import_stage_module("subtitle", "verify_burn.py", "cook_stages_verify_burn")
+    try:
+        report = vb.check(root, args.name, dub=args.dub, samples=args.samples)
+    except RuntimeError as e:
+        _die(str(e), obj={"stage": "verify-burn"})
+    report = {"output_root": str(root), "name": args.name, **report}
+    _emit_json(report)
+    sys.exit(0 if report["ok"] else 1)
+
+
+def cmd_review_sheets(args: argparse.Namespace) -> None:
+    """Cut the frame at every cue's midpoint from the burned video into contact
+    sheets (ten cues each, the subtitle bar only) under `<output-root>/_review/`
+    and run the layout check on every strip. `--dub` reads the dub release."""
+    _need_modules("review-sheets", ["numpy", "PIL"])
+    root = _video_dir(args.output_root)
+    rs = _import_stage_module("subtitle", "review_sheets.py", "cook_stages_review_sheets")
+    out = Path(args.out).resolve() if args.out else None
+    try:
+        report = rs.make(root, args.name, dub=args.dub, out=out)
+    except (RuntimeError, ValueError) as e:
+        _die(str(e), obj={"stage": "review-sheets"})
+    report = {"output_root": str(root), "name": args.name, **report}
+    _emit_json(report)
+    sys.exit(0 if report["ok"] else 1)
+
+
+# ============================================================================
 # Subcommands: make-zh / make-full-srt — thin shells over the packaged
 # subtitle stage scripts, loaded in-process (standard library only)
 # ============================================================================
@@ -2257,6 +2304,42 @@ def cmd_dub_verify_takes(args: argparse.Namespace) -> None:
     report = {"output_root": str(root), "name": args.name, **report}
     _emit_json(report)
     sys.exit(0 if report["ok"] else 1)
+
+
+def cmd_dub_verify_placement(args: argparse.Namespace) -> None:
+    """Measure where each sampled cue's first word starts in the dubbed video
+    (audio cut exactly at the cue's start, transcribed with word timestamps).
+    Exit 1 when a cue opens more than the tolerance late or has no speech."""
+    import importlib.util
+    root = _video_dir(args.output_root)
+    if importlib.util.find_spec("faster_whisper") is None:
+        _die("faster_whisper is not installed — cook dub verify-placement transcribes "
+             "the dubbed audio with it. It comes with the whisperx install of the "
+             "shared environment (video-subtitle Step 0).", obj={"stage": "verify-placement"})
+    _need_modules("verify-placement", ["soundfile"])
+    vp = _import_stage_module("dub", "verify_placement.py", "cook_stages_dub_verify_placement")
+    raw = _raw(root, args.name, ".raw.mp4")
+    if not raw.exists():
+        _die(f"raw video not found: {raw}", obj={"stage": "verify-placement"})
+    cues = sorted(set(args.cues)) if args.cues else None
+    try:
+        report = vp.check(root, args.name, _ffprobe_duration(raw), args.every, cues,
+                          log=_log)
+    except (RuntimeError, FileNotFoundError, ValueError) as e:
+        _die(str(e), obj={"stage": "verify-placement"})
+    report = {"output_root": str(root), "name": args.name, **report}
+    _emit_json(report)
+    sys.exit(0 if report["ok"] else 1)
+
+
+def cmd_dub_invalidate(args: argparse.Namespace) -> None:
+    """Delete the cached audio of the given cues (take and chunks) so the next
+    `cook dub synth` makes them again — for a line edited after its take existed."""
+    root = _video_dir(args.output_root)
+    cf = _import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit")
+    dropped = cf.drop_takes(root, sorted(set(args.cues)))
+    _emit_json({"ok": True, "stage": "invalidate", "output_root": str(root),
+                "name": args.name, "dropped": dropped})
 
 
 # ----------------------------------------------------------------------------
@@ -3265,6 +3348,21 @@ def build_parser() -> argparse.ArgumentParser:
                             "cloud-srt/*.dub.srt) instead of the bilingual one")
     pvsub.set_defaults(func=cmd_verify_subs)
 
+    # verify-burn / review-sheets
+    pvb = sub.add_parser("verify-burn", help="compare the burned video with the raw: duration, frames, and the picture area pixel by pixel")
+    pvb.add_argument("output_root")
+    pvb.add_argument("name")
+    pvb.add_argument("--dub", action="store_true", help="check cooked/<name>.dubbed.mp4")
+    pvb.add_argument("--samples", type=int, default=14, metavar="N",
+                     help="instants spread over the video to compare (default 14)")
+    pvb.set_defaults(func=cmd_verify_burn)
+    prs = sub.add_parser("review-sheets", help="cut one frame per cue of the burned video into contact sheets (ten cues each) and check every strip's layout")
+    prs.add_argument("output_root")
+    prs.add_argument("name")
+    prs.add_argument("--dub", action="store_true", help="sheet the dub release (dubbed/_full/ subtitles)")
+    prs.add_argument("--out", help="sheet folder (default <output-root>/_review/sheets)")
+    prs.set_defaults(func=cmd_review_sheets)
+
     # make-zh / make-full-srt
     pmz = sub.add_parser("make-zh", help="write transcript/<name>.zh.srt from translations.txt over en.srt's timestamps")
     pmz.add_argument("output_root")
@@ -3374,6 +3472,33 @@ def build_parser() -> argparse.ArgumentParser:
     pvt.add_argument("--device", default="cpu")
     pvt.add_argument("--compute-type", default="int8")
     pvt.set_defaults(func=cmd_dub_verify_takes)
+
+    # verify-placement — where each sampled cue's first word starts
+    pvp = dub_sub.add_parser(
+        "verify-placement",
+        help="cut each sampled cue's audio from the dubbed video at the cue's "
+             "start and measure the first word's time; a late or silent cue fails")
+    pvp.add_argument("output_root")
+    pvp.add_argument("name")
+    pvp.add_argument("--every", type=int, default=9, metavar="N",
+                     help="sample every Nth cue (default 9)")
+    pvp.add_argument("--cues", type=int, nargs="*", metavar="N",
+                     help="also sample these cue numbers (the re-synthesized ones)")
+    pvp.add_argument("--model", default="large-v3", help="faster-whisper model (default large-v3)")
+    pvp.add_argument("--device", default="cpu")
+    pvp.add_argument("--compute-type", default="int8")
+    pvp.set_defaults(func=cmd_dub_verify_placement)
+
+    # invalidate — drop cached takes so synth makes them again
+    pin = dub_sub.add_parser(
+        "invalidate",
+        help="delete the cached audio of the given cues so the next synth makes "
+             "them again (for a line edited after its take existed)")
+    pin.add_argument("output_root")
+    pin.add_argument("name")
+    pin.add_argument("--cues", type=int, nargs="+", required=True, metavar="N",
+                     help="cue numbers to drop")
+    pin.set_defaults(func=cmd_dub_invalidate)
 
     # Identity-timeline pipeline (IndexTTS2). Thin wrappers over the
     # package-internal stages/dub/full_dub.py — run as a subprocess via

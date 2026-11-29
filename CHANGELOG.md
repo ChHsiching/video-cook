@@ -38,6 +38,10 @@ Subtitle-stage fixes and pre-gate checks (2026-11 Pi creators run reflux):
 - **dub plan-merge**: new command that wraps build_merge.py. With
   `dubbed/_reference/speakers.txt`, a group never spans two speakers, and
   the command rewrites the map to the merged cue count.
+- **verify-burn**: new command. It compares the burned video with the raw: duration, frame count and rate, and in bottom-bar mode the picture area pixel by pixel at instants spread over the video. The pixel check used to be a hand-run procedure in both skills.
+- **review-sheets**: new command. It cuts one frame per cue from the burned video into contact sheets (ten cues each) under `<root>/_review/` and checks every strip's layout. A reviewer that extracted its own frames spent 4M tokens on one gate.
+- **dub verify-placement**: new command. It cuts each sampled cue's audio from the dubbed video starting exactly at the cue's start and measures the first word's time. A late or silent cue fails.
+- **dub invalidate**: new command. It drops the cached take and chunks of the given cues so synth makes them again.
 - **verify-shipment**: `--stage dub` checks the dub release. An unexpected
   video file in `cooked/` is an issue.
 - **make-zh / make-full-srt / dub scan-reference**: new commands that wrap
