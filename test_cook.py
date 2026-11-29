@@ -5898,3 +5898,85 @@ class TestVerifyShipmentDubStageAndExtras:
         report = helper._run(root)
         assert report["ok"] is False
         assert any("_作废_old.cooked.bar.mp4" in i for i in report["issues"])
+
+
+class TestMakeZhAndMakeFullSrt:
+    """The skills told the agent to run `cook make-zh` and `cook make-full-srt`;
+    neither existed, so every run reached into the package for the scripts."""
+    def _root(self, tmp_path, en_cues, lines):
+        root = tmp_path / "v"
+        _make_srt(root / "transcript" / "video.en.srt", en_cues)
+        _make_translations(root / "transcript" / "translations.txt", lines)
+        return root
+
+    def test_make_zh_lays_lines_on_the_english_timestamps(self, tmp_path):
+        root = self._root(tmp_path, [
+            (1, "00:00:01,000 --> 00:00:02,500", "Hello there."),
+            (2, "00:00:03,000 --> 00:00:04,000", "Second cue.")], ["你好。", "第二条。"])
+        report, code = _run_cook_cmd(["make-zh", str(root), "video"])
+        assert code == 0 and report["cues"] == 2
+        text = (root / "transcript" / "video.zh.srt").read_text(encoding="utf-8")
+        assert "00:00:01,000 --> 00:00:02,500\n你好。" in text and "Second" not in text
+
+    def test_make_zh_refuses_a_count_mismatch(self, tmp_path):
+        root = self._root(tmp_path, [(1, "00:00:01,000 --> 00:00:02,000", "One.")], ["一。", "二。"])
+        report, code = _run_cook_cmd(["make-zh", str(root), "video"])
+        assert code == 1 and "count mismatch" in report["error"]
+
+    def test_make_full_srt_merges_fragments_at_sentence_ends(self, tmp_path):
+        root = self._root(tmp_path, [
+            (1, "00:00:01,000 --> 00:00:01,400", "And"),
+            (2, "00:00:01,400 --> 00:00:02,000", "then it stops."),
+            (3, "00:00:02,000 --> 00:00:02,500", "Next one.")], ["一", "二", "三"])
+        report, code = _run_cook_cmd(["make-full-srt", str(root), "video"])
+        assert code == 0 and report["cues"] == 2
+        out = (root / "transcript" / "video.en.full.srt").read_text(encoding="utf-8")
+        assert "00:00:01,000 --> 00:00:02,000\nAnd then it stops." in out
+        assert "00:00:02,000 --> 00:00:02,500\nNext one." in out
+
+
+class TestScanReferenceCli:
+    def _run(self, monkeypatch, argv):
+        seen = {}
+
+        class _R:
+            returncode = 0
+            stdout = "cand1: 10.0-25.0\n"
+
+        def fake(cmd, **kw):
+            seen["cmd"] = cmd
+            return _R()
+
+        monkeypatch.setattr(cook.subprocess, "run", fake)
+        report, code = _run_cook_cmd(argv)
+        return report, code, seen.get("cmd", [])
+
+    def test_scan_cuts_from_vocals_into_the_reference_dir(self, tmp_path, monkeypatch):
+        root = tmp_path / "v"
+        (root / "dubbed").mkdir(parents=True)
+        (root / "dubbed" / "vocals.wav").write_bytes(b"x")
+        report, code, cmd = self._run(monkeypatch, ["dub", "scan-reference", str(root), "video", "--python", "py.exe"])
+        assert code == 0 and report["ok"] is True
+        assert cmd[0] == "py.exe" and cmd[1].endswith("scan_reference.py")
+        assert str(root / "dubbed" / "vocals.wav") in cmd
+        assert cmd[cmd.index("--out") + 1] == str(root / "dubbed" / "_reference")
+        assert "--full-band" not in cmd
+
+    def test_full_band_flag_supplies_the_raw_video(self, tmp_path, monkeypatch):
+        root = tmp_path / "v"
+        (root / "dubbed").mkdir(parents=True)
+        (root / "dubbed" / "vocals.wav").write_bytes(b"x")
+        _report, _code, cmd = self._run(monkeypatch, ["dub", "scan-reference", str(root), "video", "--full-band"])
+        assert cmd[cmd.index("--full-band") + 1] == str(root / "raw" / "video.raw.mp4")
+
+    def test_score_mode_forwards_takes_and_anchor(self, tmp_path, monkeypatch):
+        _report, code, cmd = self._run(monkeypatch, ["dub", "scan-reference", "--score", "a.wav", "b.wav", "--anchor", "ref.wav"])
+        assert code == 0
+        assert cmd[cmd.index("--score") + 1:cmd.index("--anchor")] == ["a.wav", "b.wav"]
+        assert cmd[-1] == "ref.wav"
+
+    def test_scan_without_vocals_dies(self, tmp_path, monkeypatch):
+        root = tmp_path / "v"
+        root.mkdir()
+        report, code, _cmd = self._run(monkeypatch, ["dub", "scan-reference", str(root), "video"])
+        assert code == 1 and "vocals.wav" in report["error"]

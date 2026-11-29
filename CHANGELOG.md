@@ -36,6 +36,11 @@ Subtitle-stage fixes and pre-gate checks (2026-11 Pi creators run reflux):
   map is rewritten to the merged cue count.
 - **verify-shipment**: `--stage dub` checks the dub release; an unexpected
   video file in `cooked/` is an issue.
+- **make-zh / make-full-srt / dub scan-reference**: new commands over the
+  packaged scripts. The skills already named these three invocations; each
+  was missing from the CLI, so every run reached into the package instead.
+  `scan-reference <root> <name> [--full-band] [--python]` scans
+  `dubbed/vocals.wav` into `dubbed/_reference/`, or `--score … --anchor`.
 
 ## 0.9.3 (2026-11-07)
 

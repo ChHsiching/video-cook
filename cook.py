@@ -1947,6 +1947,53 @@ def cmd_verify_subs(args: argparse.Namespace) -> None:
 
 
 # ============================================================================
+# Subcommands: make-zh / make-full-srt — thin shells over the packaged
+# subtitle stage scripts, loaded in-process (standard library only)
+# ============================================================================
+
+def _run_stage_main(mod, script: str, argv: list[str]) -> None:
+    """Run a packaged stage script's main() with a synthetic argv. Its prose
+    goes to stderr; a sys.exit(message) becomes cook's JSON error."""
+    import contextlib
+    old = sys.argv
+    sys.argv = [script] + argv
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            mod.main()
+    except SystemExit as e:
+        if e.code:
+            _die(str(e.code), obj={"stage": script})
+    finally:
+        sys.argv = old
+
+
+def cmd_make_zh(args: argparse.Namespace) -> None:
+    """Write transcript/<name>.zh.srt: the lines of translations.txt laid on
+    en.srt's timestamps (line N = cue N; the counts must match)."""
+    root = _video_dir(args.output_root)
+    mod = _import_stage_module("subtitle", "make_zh.py", "cook_stages_make_zh")
+    _run_stage_main(mod, "make_zh.py", [str(root), args.name])
+    zh = root / "transcript" / f"{args.name}.zh.srt"
+    if not zh.is_file():
+        _die(f"make-zh wrote nothing to {zh}", obj={"stage": "make-zh"})
+    _emit_json({"ok": True, "stage": "make-zh", "output": str(zh),
+                "cues": len(_read_srt_cues(zh))})
+
+
+def cmd_make_full_srt(args: argparse.Namespace) -> None:
+    """Write transcript/<name>.en.full.srt: en.srt's fragment cues merged at
+    sentence-ending punctuation — the transcript video-dubbing synthesizes from."""
+    root = _video_dir(args.output_root)
+    mod = _import_stage_module("subtitle", "make_full_srt.py", "cook_stages_make_full_srt")
+    _run_stage_main(mod, "make_full_srt.py", [str(root), args.name])
+    out = root / "transcript" / f"{args.name}.en.full.srt"
+    if not out.is_file():
+        _die(f"make-full-srt wrote nothing to {out}", obj={"stage": "make-full-srt"})
+    _emit_json({"ok": True, "stage": "make-full-srt", "output": str(out),
+                "cues": len(_read_srt_cues(out))})
+
+
+# ============================================================================
 # Subcommand group: dub (video-dubbing skill — Chinese voiceover)
 
 
@@ -2119,9 +2166,43 @@ def cmd_dub_verify(args: argparse.Namespace) -> None:
 
 
 # ----------------------------------------------------------------------------
-# dub subcommands: plan-merge / check-fit / verify-takes
-# Light checks in cook's own python, loaded in-process like measure-rate.
+# dub subcommands: plan-merge / check-fit / verify-takes / scan-reference
+# Light checks in cook's own python, loaded in-process like measure-rate;
+# scan-reference launches its packaged script under --python.
 # ----------------------------------------------------------------------------
+
+def cmd_dub_scan_reference(args: argparse.Namespace) -> None:
+    """Rank reference-clip windows on dubbed/vocals.wav and cut the top ones
+    into dubbed/_reference/ (cand1.wav …; with --full-band also 48k copies cut
+    from raw/<name>.raw.mp4) — or --score takes against --anchor. Runs the
+    packaged scan_reference.py under --python: its whisper and embedding deps
+    live in the IndexTTS2 venv."""
+    py_bin = getattr(args, "python", None) or sys.executable
+    script = _stage_script("dub", "scan_reference.py")
+    result: dict[str, Any] = {}
+    if args.score:
+        if not args.anchor:
+            _die("--score needs --anchor", obj={"stage": "scan-reference"})
+        cmd = [py_bin, str(script), "--score", *args.score, "--anchor", str(args.anchor)]
+    else:
+        root = _video_dir(args.output_root)
+        vocals = _dubbed_dir(root) / "vocals.wav"
+        if not vocals.exists():
+            _die(f"vocals.wav not found: {vocals} — run cook dub separate first",
+                 obj={"stage": "scan-reference"})
+        out = _dubbed_dir(root) / "_reference"
+        out.mkdir(parents=True, exist_ok=True)
+        cmd = [py_bin, str(script), str(vocals), "--out", str(out),
+               "--win", str(args.win), "--top", str(args.top)]
+        if args.full_band:
+            cmd += ["--full-band", str(_raw(root, args.name, ".raw.mp4"))]
+        result = {"output_root": str(root), "name": args.name, "out_dir": str(out)}
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    sys.stderr.write(r.stdout or "")
+    if r.returncode != 0:
+        _die(f"scan-reference failed (exit {r.returncode})", obj={"stage": "scan-reference", **result})
+    wavs = sorted(p.name for p in Path(result["out_dir"]).glob("cand*.wav")) if result else []
+    _emit_json({"ok": True, "stage": "scan-reference", **result, "candidates": wavs})
 
 def cmd_dub_plan_merge(args: argparse.Namespace) -> None:
     """Group short script lines into the 9-24-syllable band (never across two
@@ -3184,6 +3265,16 @@ def build_parser() -> argparse.ArgumentParser:
                             "cloud-srt/*.dub.srt) instead of the bilingual one")
     pvsub.set_defaults(func=cmd_verify_subs)
 
+    # make-zh / make-full-srt
+    pmz = sub.add_parser("make-zh", help="write transcript/<name>.zh.srt from translations.txt over en.srt's timestamps")
+    pmz.add_argument("output_root")
+    pmz.add_argument("name")
+    pmz.set_defaults(func=cmd_make_zh)
+    pmf = sub.add_parser("make-full-srt", help="merge en.srt fragment cues into full-sentence cues (transcript/<name>.en.full.srt) for dubbing")
+    pmf.add_argument("output_root")
+    pmf.add_argument("name")
+    pmf.set_defaults(func=cmd_make_full_srt)
+
     # show-source
     pss = sub.add_parser("show-source",
                          help="extract key fields from source.json for translation/upload context")
@@ -3220,6 +3311,24 @@ def build_parser() -> argparse.ArgumentParser:
     pdv.add_argument("output_root")
     pdv.add_argument("name")
     pdv.set_defaults(func=cmd_dub_verify)
+
+    # scan-reference — reference-clip candidates (packaged script under --python)
+    psr = dub_sub.add_parser(
+        "scan-reference",
+        help="rank reference-clip windows on dubbed/vocals.wav and cut the top "
+             "ones into dubbed/_reference/ (cand1.wav ...); --score takes "
+             "against --anchor instead of scanning")
+    psr.add_argument("output_root", nargs="?", help="per-video dir (scan mode)")
+    psr.add_argument("name", nargs="?", help="<name> stem (scan mode)")
+    psr.add_argument("--full-band", action="store_true",
+                     help="also cut 48k copies of the candidates from raw/<name>.raw.mp4")
+    psr.add_argument("--win", type=float, default=15.0, help="window length in seconds")
+    psr.add_argument("--top", type=int, default=3, help="candidates to cut")
+    psr.add_argument("--score", nargs="+", metavar="TAKE",
+                     help="score these takes against --anchor instead of scanning")
+    psr.add_argument("--anchor", help="anchor wav for --score (the speaker's real voice)")
+    psr.add_argument("--python", help="interpreter for the script (the IndexTTS2 venv)")
+    psr.set_defaults(func=cmd_dub_scan_reference)
 
     # plan-merge — group short script lines before synth
     pplan = dub_sub.add_parser(
