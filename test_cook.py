@@ -5685,6 +5685,18 @@ class TestVerifySubs:
         r = self._check(root)
         assert r["ok"] is True and r["midline_cuts"] == [1]
 
+    def test_dangling_connective_across_a_real_pause_is_only_listed(self, tmp_path):
+        root = tmp_path / "v"
+        self._split_release(root, ["因为这里面太多靠对系统里流什么数据。"],
+                            ["因为这里面太多靠", "对系统里流什么数据。"],
+                            ["because it relies on the data."], ["because it relies on the data."])
+        for rel in ("transcript/video.zh.merged.srt", "subtitle/video.bilingual.srt", "cloud-srt/zh.srt"):
+            p = root / rel
+            p.write_text(p.read_text(encoding="utf-8").replace(
+                "00:00:02,000 --> 00:00:04,000", "00:00:07,000 --> 00:00:09,000"), encoding="utf-8")
+        r = self._check(root)
+        assert r["ok"] is True and r["midline_cuts"] == [1]
+
     def test_true_duplicate_cue_fails(self, tmp_path):
         root = tmp_path / "v"
         rel = _clean_release(root, self.ZH, self.EN)

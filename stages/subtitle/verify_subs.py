@@ -39,6 +39,16 @@ _TIMING = re.compile(r"(\d+:\d\d:\d\d[,.]\d{1,4})\s*-->\s*(\d+:\d\d:\d\d[,.]\d{1
 _OPENERS = "的了着过吗呢吧啊呀嘛哦啦"
 _DANGLERS = "把被给让使向往对从靠为比跟将由连替和或与但而来去"
 _PUNCT = "，。！？、；：…"
+# A dangling connective mirrors the speech when the speaker paused there: the
+# cue ending on it stays a listed cut, not a failure.
+PAUSE_S = 1.0
+
+
+def _gap_before(cues, n: int) -> float:
+    """Seconds between cue n's end and cue n+1's start (n is 1-based)."""
+    if n >= len(cues):
+        return 0.0
+    return _seconds(cues[n][0]) - _seconds(cues[n - 1][1])
 
 
 def has_cjk(s: str) -> bool:
@@ -188,7 +198,7 @@ def check(root: Path, name: str, dub: bool = False, video_seconds: float | None 
                 if nxt and (nxt[0] in _OPENERS or nxt[0] in _PUNCT):
                     issues.append({"check": "split_word", "detail": (
                         f"zh merged cue {n} leaves an orphan: ...{t[-10:]} | {nxt[:6]}...")})
-                elif t[-1] in _DANGLERS:
+                elif t[-1] in _DANGLERS and _gap_before(merged["zh"], n) < PAUSE_S:
                     issues.append({"check": "split_word", "detail": (
                         f"zh merged cue {n} ends on {t[-1]} with no object: ...{t[-12:]} | {nxt[:6]}...")})
                 else:
