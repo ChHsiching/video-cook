@@ -20,28 +20,32 @@ Subtitle-stage fixes and pre-gate checks (2026-11 Pi creators run reflux):
 - **subtitles: merge-short dedups exact repeats only.** A short cue whose
   text was a substring of its neighbour was dropped as a repeat, for example
   a spoken "对。" after a line containing 对.
-- **verify-subs**: new command. It checks that the source text survives
-  merge-short, that every merged cue appears in order inside the bilingual
-  stream, four-digit timestamps, Chinese cues that strand a particle or a
-  connective without its object, true duplicate cues, width ceilings, the
-  timeline, and the cloud-srt copies against the merged files. `--dub`
-  checks the dub release. `verify-subs` lists other mid-line cuts under
-  `midline_cuts` without failing.
-- **dub check-fit**: new command. It measures every cached take against its
-  real window (from the cue start to the next cue's start) before assemble.
-  The assembler would compress any take over `--max-factor` (default 1.12),
-  and the command exits 1 for those.
-- **dub verify-takes**: new command. It transcribes each cached take back
-  (faster-whisper, default large-v3 on CPU) and compares it with the script
-  line. It names any cue whose similarity falls under `--threshold`
+- **verify-shipment --content / --sheets**: `--content` also reconciles the
+  subtitle text with its sources (the source text survives merge-short, every
+  merged cue appears in order inside the bilingual stream, four-digit
+  timestamps, Chinese cues that strand a particle or a connective without its
+  object, true duplicate cues, width ceilings, the timeline, and the cloud-srt
+  copies against the merged files; `--stage dub` checks the dub release; other
+  mid-line cuts are listed under `midline_cuts` without failing) and compares
+  the picture area with the raw at instants spread over the video.
+  `--sheets` also cuts one frame per cue into review contact sheets under
+  `<root>/_review/` and checks every strip's layout. Each of these used to be
+  a hand-run procedure; a reviewer that extracted its own frames spent 4M
+  tokens on one gate.
+- **dub verify-takes**: new command. It measures every cached take against its
+  real window (from the cue start to the next cue's start) and transcribes each
+  take back (faster-whisper, default large-v3 on CPU) against its script line.
+  It names any take the assembler would compress by more than `--max-factor`
+  (default 1.12) and any cue whose similarity falls under `--threshold`
   (default 0.85).
-- **dub plan-merge**: new command that wraps build_merge.py. With
-  `dubbed/_reference/speakers.txt`, a group never spans two speakers, and
-  the command rewrites the map to the merged cue count.
-- **verify-burn**: new command. It compares the burned video with the raw: duration, frame count and rate, and in bottom-bar mode the picture area pixel by pixel at instants spread over the video. The pixel check used to be a hand-run procedure in both skills.
-- **review-sheets**: new command. It cuts one frame per cue from the burned video into contact sheets (ten cues each) under `<root>/_review/` and checks every strip's layout. A reviewer that extracted its own frames spent 4M tokens on one gate.
-- **dub verify-placement**: new command. It cuts each sampled cue's audio from the dubbed video starting exactly at the cue's start and measures the first word's time. A late or silent cue fails.
-- **dub invalidate**: new command. It drops the cached take and chunks of the given cues so synth makes them again.
+- **dub verify --placement**: new option. It cuts each sampled cue's audio
+  from the dubbed video starting exactly at the cue's start and measures the
+  first word's time. A late or silent cue fails.
+- **dub synth --resynth N…**: new option. It drops the cached take and chunks
+  of the given cues so they are synthesized again.
+- **dub merge --plan**: new option that runs the build_merge planner. With
+  `dubbed/_reference/speakers.txt`, a group never spans two speakers, and the
+  map is rewritten to the merged cue count.
 - **verify-shipment**: `--stage dub` checks the dub release. An unexpected
   video file in `cooked/` is an issue.
 - **make-zh / make-full-srt / dub scan-reference**: new commands that wrap

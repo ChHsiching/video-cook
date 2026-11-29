@@ -1,4 +1,4 @@
-"""Burned-video check — `cook verify-burn`.
+"""Burned-video check — `cook verify-shipment --content`.
 
 A burn pads a black bar under the picture and draws the subtitles inside it.
 Three things can go wrong and none shows in the files' existence or size: the

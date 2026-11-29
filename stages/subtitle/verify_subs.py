@@ -1,4 +1,4 @@
-"""Token reconciliation for the subtitle products — `cook verify-subs`.
+"""Token reconciliation for the subtitle products — `cook verify-shipment --content`.
 
 After the agent finishes translating, three deterministic stages rewrite the
 subtitle text: shorten, merge-short and the biliteral union. All three are

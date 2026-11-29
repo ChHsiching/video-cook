@@ -1910,10 +1910,44 @@ def cmd_verify_shipment(args: argparse.Namespace) -> None:
             issues.append("unexpected video files in cooked/: " + ", ".join(extra)
                           + " — move superseded burns out of cooked/")
 
+    # --content: the subtitle text against its sources and the picture area
+    # against the raw; --sheets: also the review contact sheets with a layout
+    # check on every strip. Off by default — the file checks alone are what
+    # "is everything here" asks.
+    content: dict[str, Any] = {}
+    if getattr(args, "content", False) or getattr(args, "sheets", None) is not None:
+        dub = args.stage == "dub"
+        raw_mp4 = _raw(root, name, ".raw.mp4")
+        vs = _import_stage_module("subtitle", "verify_subs.py", "cook_stages_verify_subs")
+        try:
+            content["subs"] = vs.check(root, name, dub=dub,
+                                       video_seconds=_ffprobe_duration(raw_mp4) if raw_mp4.exists() else None)
+        except (ValueError, OSError) as e:
+            content["subs"] = {"ok": False, "issues": [{"check": "parse", "detail": str(e)}], "missing": []}
+        subs = content["subs"]
+        issues += [f"subs: missing {m}" for m in subs.get("missing", [])]
+        issues += [f"subs: {i['detail']}" for i in subs.get("issues", [])]
+        vb = _import_stage_module("subtitle", "verify_burn.py", "cook_stages_verify_burn")
+        try:
+            content["burn"] = vb.check(root, name, dub=dub)
+        except (RuntimeError, ImportError, OSError) as e:
+            content["burn"] = {"ok": False, "issues": [f"{e}"]}
+        issues += [f"burn: {i}" for i in content["burn"].get("issues", [])]
+        issues += [f"burn: missing {m}" for m in content["burn"].get("missing", [])]
+        if getattr(args, "sheets", None) is not None:
+            rs = _import_stage_module("subtitle", "review_sheets.py", "cook_stages_review_sheets")
+            out = Path(args.sheets).resolve() if isinstance(args.sheets, str) else None
+            try:
+                content["sheets"] = rs.make(root, name, dub=dub, out=out)
+            except (RuntimeError, ValueError, ImportError, OSError) as e:
+                content["sheets"] = {"ok": False, "issues": [{"cue": None, "problem": str(e)}], "missing": []}
+            issues += [f"sheets: missing {m}" for m in content["sheets"].get("missing", [])]
+            issues += [f"sheets: cue {i.get('cue')}: {i['problem']}" for i in content["sheets"].get("issues", [])]
     report = {
         "ok": not missing and not issues,
         "output_root": str(root),
         "name": name,
+        "content": content,
         "stage": args.stage or "all",
         "present": sorted(present),
         "missing": sorted(missing),
@@ -1926,72 +1960,6 @@ def cmd_verify_shipment(args: argparse.Namespace) -> None:
 # ============================================================================
 # Subcommand: verify-subs — the subtitle text survived its three rewrites
 # ============================================================================
-
-def cmd_verify_subs(args: argparse.Namespace) -> None:
-    """Reconcile the subtitle products against their sources: conservation,
-    order inside the bilingual stream, and shape (timestamps, split words,
-    duplicates, widths, timeline, cloud copies). `--dub` checks the dub
-    release's files under dubbed/_full/ and cloud-srt/*.dub.srt.
-    Exit 0 = clean. Exit 1 = `issues` names each finding."""
-    root = _video_dir(args.output_root)
-    vs = _import_stage_module("subtitle", "verify_subs.py", "cook_stages_verify_subs")
-    raw = _raw(root, args.name, ".raw.mp4")
-    video_seconds = _ffprobe_duration(raw) if raw.exists() else None
-    try:
-        report = vs.check(root, args.name, dub=args.dub, video_seconds=video_seconds)
-    except ValueError as e:
-        _die(str(e), obj={"stage": "verify-subs"})
-    report = {"output_root": str(root), "name": args.name, **report}
-    _emit_json(report)
-    sys.exit(0 if report["ok"] else 1)
-
-
-# ============================================================================
-# Subcommands: verify-burn / review-sheets — the burned video's mechanical
-# checks (picture integrity; review contact sheets with a layout check)
-# ============================================================================
-
-def _need_modules(stage: str, names: list[str]) -> None:
-    import importlib.util
-    missing = [n for n in names if importlib.util.find_spec(n) is None]
-    if missing:
-        _die(f"{' and '.join(missing)} not installed — {stage} needs them. "
-             "Run: pip install video-cook[review]", obj={"stage": stage})
-
-
-def cmd_verify_burn(args: argparse.Namespace) -> None:
-    """Compare the burned video with the raw: duration, frame count and rate,
-    and in bottom-bar mode the picture area pixel by pixel at sampled instants
-    (re-encode noise passes; a misplaced bar or subtitle ink fails). `--dub`
-    checks `cooked/<name>.dubbed.mp4`."""
-    _need_modules("verify-burn", ["numpy"])
-    root = _video_dir(args.output_root)
-    vb = _import_stage_module("subtitle", "verify_burn.py", "cook_stages_verify_burn")
-    try:
-        report = vb.check(root, args.name, dub=args.dub, samples=args.samples)
-    except RuntimeError as e:
-        _die(str(e), obj={"stage": "verify-burn"})
-    report = {"output_root": str(root), "name": args.name, **report}
-    _emit_json(report)
-    sys.exit(0 if report["ok"] else 1)
-
-
-def cmd_review_sheets(args: argparse.Namespace) -> None:
-    """Cut the frame at every cue's midpoint from the burned video into contact
-    sheets (ten cues each, the subtitle bar only) under `<output-root>/_review/`
-    and run the layout check on every strip. `--dub` reads the dub release."""
-    _need_modules("review-sheets", ["numpy", "PIL"])
-    root = _video_dir(args.output_root)
-    rs = _import_stage_module("subtitle", "review_sheets.py", "cook_stages_review_sheets")
-    out = Path(args.out).resolve() if args.out else None
-    try:
-        report = rs.make(root, args.name, dub=args.dub, out=out)
-    except (RuntimeError, ValueError) as e:
-        _die(str(e), obj={"stage": "review-sheets"})
-    report = {"output_root": str(root), "name": args.name, **report}
-    _emit_json(report)
-    sys.exit(0 if report["ok"] else 1)
-
 
 # ============================================================================
 # Subcommands: make-zh / make-full-srt — thin shells over the packaged
@@ -2200,10 +2168,26 @@ def cmd_dub_verify(args: argparse.Namespace) -> None:
             if abs(dub_dur - raw_dur) / raw_dur > 0.02:
                 issues.append(f"dub.wav duration off: raw={raw_dur:.1f}s dub={dub_dur:.1f}s")
 
+    placement: dict[str, Any] | None = None
+    if getattr(args, "placement", False):
+        import importlib.util
+        if importlib.util.find_spec("faster_whisper") is None or importlib.util.find_spec("soundfile") is None:
+            _die("faster_whisper or soundfile is not installed — the placement check "
+                 "transcribes the dubbed audio. They come with the whisperx install of "
+                 "the shared environment (video-subtitle Step 0).", obj={"stage": "verify"})
+        vp = _import_stage_module("dub", "verify_placement.py", "cook_stages_dub_verify_placement")
+        try:
+            placement = vp.check(root, name, _ffprobe_duration(_raw(root, name, ".raw.mp4")), args.every,
+                                 sorted(set(args.cues)) if args.cues else None, model=args.model, log=_log)
+        except (RuntimeError, FileNotFoundError, ValueError) as e:
+            _die(str(e), obj={"stage": "verify"})
+        if not placement["ok"]:
+            issues.append(f"placement: {len(placement['late'])} late and {len(placement['silent'])} silent cues")
     report = {
         "ok": not missing and not issues,
         "output_root": str(root),
         "name": name,
+        "placement": placement,
         "present": sorted(present),
         "missing": sorted(missing),
         "issues": issues,
@@ -2213,7 +2197,7 @@ def cmd_dub_verify(args: argparse.Namespace) -> None:
 
 
 # ----------------------------------------------------------------------------
-# dub subcommands: plan-merge / check-fit / verify-takes / scan-reference
+# dub subcommands: scan-reference / verify-takes
 # Light checks in cook's own python, loaded in-process like measure-rate;
 # scan-reference launches its packaged script under --python.
 # ----------------------------------------------------------------------------
@@ -2251,39 +2235,6 @@ def cmd_dub_scan_reference(args: argparse.Namespace) -> None:
     wavs = sorted(p.name for p in Path(result["out_dir"]).glob("cand*.wav")) if result else []
     _emit_json({"ok": True, "stage": "scan-reference", **result, "candidates": wavs})
 
-def cmd_dub_plan_merge(args: argparse.Namespace) -> None:
-    """Group short script lines into the 9-24-syllable band (never across two
-    speakers when dubbed/_reference/speakers.txt exists), rewriting
-    en.full.srt, translations_dub.txt and the speaker map together; reusable
-    takes are copied to their new indices. Re-run `cook dub make-srt` after."""
-    root = _video_dir(args.output_root)
-    bm = _import_stage_module("dub", "build_merge.py", "cook_stages_dub_build_merge")
-    try:
-        summary = bm.run(root, args.name, args.max_gap, args.band_max, log=_log)
-    except (OSError, ValueError, AssertionError) as e:
-        _die(f"plan-merge failed: {e}", obj={"stage": "plan-merge"})
-    _emit_json({"ok": True, "stage": "plan-merge", "output_root": str(root),
-                "name": args.name, **summary})
-
-
-def cmd_dub_check_fit(args: argparse.Namespace) -> None:
-    """Measure every cached take against its real window (cue start -> next
-    cue's start) before assembly. Exit 1 when a take would be compressed by
-    more than --max-factor: rewrite that line and re-synthesize the cue."""
-    root = _video_dir(args.output_root)
-    cf = _import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit")
-    raw = _raw(root, args.name, ".raw.mp4")
-    if not raw.exists():
-        _die(f"raw video not found: {raw}", obj={"stage": "check-fit"})
-    try:
-        report = cf.check(root, args.name, _ffprobe_duration(raw), args.max_factor)
-    except ValueError as e:
-        _die(str(e), obj={"stage": "check-fit"})
-    report = {"output_root": str(root), "name": args.name, **report}
-    _emit_json(report)
-    sys.exit(0 if report["ok"] else 1)
-
-
 def cmd_dub_verify_takes(args: argparse.Namespace) -> None:
     """Transcribe each cached take back and compare it with its script line.
     Exit 1 when a take's similarity is under --threshold (or a take is
@@ -2301,45 +2252,15 @@ def cmd_dub_verify_takes(args: argparse.Namespace) -> None:
                           args.compute_type, cues, log=_log)
     except (FileNotFoundError, ValueError) as e:
         _die(str(e), obj={"stage": "verify-takes"})
-    report = {"output_root": str(root), "name": args.name, **report}
-    _emit_json(report)
-    sys.exit(0 if report["ok"] else 1)
-
-
-def cmd_dub_verify_placement(args: argparse.Namespace) -> None:
-    """Measure where each sampled cue's first word starts in the dubbed video
-    (audio cut exactly at the cue's start, transcribed with word timestamps).
-    Exit 1 when a cue opens more than the tolerance late or has no speech."""
-    import importlib.util
-    root = _video_dir(args.output_root)
-    if importlib.util.find_spec("faster_whisper") is None:
-        _die("faster_whisper is not installed — cook dub verify-placement transcribes "
-             "the dubbed audio with it. It comes with the whisperx install of the "
-             "shared environment (video-subtitle Step 0).", obj={"stage": "verify-placement"})
-    _need_modules("verify-placement", ["soundfile"])
-    vp = _import_stage_module("dub", "verify_placement.py", "cook_stages_dub_verify_placement")
-    raw = _raw(root, args.name, ".raw.mp4")
-    if not raw.exists():
-        _die(f"raw video not found: {raw}", obj={"stage": "verify-placement"})
-    cues = sorted(set(args.cues)) if args.cues else None
+    fit_mod = _import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit")
     try:
-        report = vp.check(root, args.name, _ffprobe_duration(raw), args.every, cues,
-                          log=_log)
-    except (RuntimeError, FileNotFoundError, ValueError) as e:
-        _die(str(e), obj={"stage": "verify-placement"})
-    report = {"output_root": str(root), "name": args.name, **report}
+        fit = fit_mod.check(root, args.name, _ffprobe_duration(_raw(root, args.name, ".raw.mp4")), args.max_factor)
+    except ValueError as e:
+        _die(str(e), obj={"stage": "verify-takes"})
+    report = {"output_root": str(root), "name": args.name, "fit": fit, **report}
+    report["ok"] = report["ok"] and fit["ok"]
     _emit_json(report)
     sys.exit(0 if report["ok"] else 1)
-
-
-def cmd_dub_invalidate(args: argparse.Namespace) -> None:
-    """Delete the cached audio of the given cues (take and chunks) so the next
-    `cook dub synth` makes them again — for a line edited after its take existed."""
-    root = _video_dir(args.output_root)
-    cf = _import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit")
-    dropped = cf.drop_takes(root, sorted(set(args.cues)))
-    _emit_json({"ok": True, "stage": "invalidate", "output_root": str(root),
-                "name": args.name, "dropped": dropped})
 
 
 # ----------------------------------------------------------------------------
@@ -2360,6 +2281,12 @@ def cmd_dub_synth(args: argparse.Namespace) -> None:
     supervisor; --stagger S spaces each worker k's heavy model load k*S
     seconds apart so N simultaneous loads don't thrash the disk. Worker exit
     codes aggregate: any non-zero fails the stage."""
+    if getattr(args, "resynth", None):
+        cf = _import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit")
+        wanted = sorted(set(args.resynth))
+        dropped = cf.drop_takes(_video_dir(args.output_root), wanted)
+        _log(f"resynth: dropped the cached audio of cues {dropped}"
+             + ("" if dropped == wanted else f"; no cached audio for {sorted(set(wanted) - set(dropped))}"))
     _run_dub_stage("synth", args.output_root, args.name,
                    python=getattr(args, "python", None),
                    detach=getattr(args, "detach", False),
@@ -2691,6 +2618,18 @@ def cmd_dub_merge(args: argparse.Namespace) -> None:
          (en) / first text (zh) — the pairing marker.
     On success both originals are backed up once as *.v1 (an existing .v1 is
     kept: it holds the pristine pre-any-merge state)."""
+    if getattr(args, "plan", False):
+        if args.group or args.expect:
+            _die("--plan groups short lines by rule; --group/--expect name manual groups",
+                 obj={"stage": "merge"})
+        bm = _import_stage_module("dub", "build_merge.py", "cook_stages_dub_build_merge")
+        try:
+            summary = bm.run(_video_dir(args.output_root), args.name, args.max_gap, args.band_max, log=_log)
+        except (OSError, ValueError, AssertionError) as e:
+            _die(f"plan failed: {e}", obj={"stage": "merge"})
+        _emit_json({"ok": True, "stage": "merge", "output_root": str(_video_dir(args.output_root)),
+                    "name": args.name, "plan": summary})
+        return
     root = _video_dir(args.output_root)
     name = args.name
     en_path = root / "transcript" / f"{name}.en.full.srt"
@@ -3334,34 +3273,13 @@ def build_parser() -> argparse.ArgumentParser:
     pvs.add_argument("name")
     pvs.add_argument("--stage", choices=["raw", "transcript", "subtitle",
                                           "cloud-srt", "cooked", "root", "dub"])
+    pvs.add_argument("--content", action="store_true",
+                    help="also reconcile the subtitle text with its sources "
+                         "(cook verify-subs) and compare the picture area with the raw")
+    pvs.add_argument("--sheets", nargs="?", const=True, default=None, metavar="DIR",
+                    help="also cut the review contact sheets (default <output-root>/_review/) "
+                         "and check every strip's layout")
     pvs.set_defaults(func=cmd_verify_shipment)
-
-    # verify-subs
-    pvsub = sub.add_parser(
-        "verify-subs",
-        help="prove the subtitle text survived shorten/merge-short/biliteral: "
-             "conservation, order, timestamps, split words, duplicates, widths")
-    pvsub.add_argument("output_root")
-    pvsub.add_argument("name")
-    pvsub.add_argument("--dub", action="store_true",
-                       help="check the dub release (dubbed/_full/ and "
-                            "cloud-srt/*.dub.srt) instead of the bilingual one")
-    pvsub.set_defaults(func=cmd_verify_subs)
-
-    # verify-burn / review-sheets
-    pvb = sub.add_parser("verify-burn", help="compare the burned video with the raw: duration, frames, and the picture area pixel by pixel")
-    pvb.add_argument("output_root")
-    pvb.add_argument("name")
-    pvb.add_argument("--dub", action="store_true", help="check cooked/<name>.dubbed.mp4")
-    pvb.add_argument("--samples", type=int, default=14, metavar="N",
-                     help="instants spread over the video to compare (default 14)")
-    pvb.set_defaults(func=cmd_verify_burn)
-    prs = sub.add_parser("review-sheets", help="cut one frame per cue of the burned video into contact sheets (ten cues each) and check every strip's layout")
-    prs.add_argument("output_root")
-    prs.add_argument("name")
-    prs.add_argument("--dub", action="store_true", help="sheet the dub release (dubbed/_full/ subtitles)")
-    prs.add_argument("--out", help="sheet folder (default <output-root>/_review/sheets)")
-    prs.set_defaults(func=cmd_review_sheets)
 
     # make-zh / make-full-srt
     pmz = sub.add_parser("make-zh", help="write transcript/<name>.zh.srt from translations.txt over en.srt's timestamps")
@@ -3408,6 +3326,14 @@ def build_parser() -> argparse.ArgumentParser:
                              help="verify the dubbed/ shipment is complete")
     pdv.add_argument("output_root")
     pdv.add_argument("name")
+    pdv.add_argument("--placement", action="store_true",
+                    help="also measure where each sampled cue's first word starts in the "
+                         "dubbed video (faster-whisper); a late or silent cue fails")
+    pdv.add_argument("--every", type=int, default=9, metavar="N",
+                    help="with --placement: sample every Nth cue (default 9)")
+    pdv.add_argument("--cues", type=int, nargs="*", metavar="N",
+                    help="with --placement: also sample these cue numbers")
+    pdv.add_argument("--model", default="large-v3", help="with --placement: faster-whisper model")
     pdv.set_defaults(func=cmd_dub_verify)
 
     # scan-reference — reference-clip candidates (packaged script under --python)
@@ -3428,38 +3354,12 @@ def build_parser() -> argparse.ArgumentParser:
     psr.add_argument("--python", help="interpreter for the script (the IndexTTS2 venv)")
     psr.set_defaults(func=cmd_dub_scan_reference)
 
-    # plan-merge — group short script lines before synth
-    pplan = dub_sub.add_parser(
-        "plan-merge",
-        help="group short script lines into the 9-24-syllable band, never "
-             "across two speakers; rewrites en.full.srt + translations_dub.txt "
-             "+ speakers.txt together (re-run make-srt after)")
-    pplan.add_argument("output_root")
-    pplan.add_argument("name")
-    pplan.add_argument("--max-gap", type=float, default=1.5, metavar="SECONDS",
-                       help="max inter-cue pause to merge across (default 1.5)")
-    pplan.add_argument("--band-max", type=int, default=24, metavar="SYLLABLES",
-                       help="max syllables in a merged group (default 24)")
-    pplan.set_defaults(func=cmd_dub_plan_merge)
-
-    # check-fit — takes against their real windows, before assemble
-    pcf = dub_sub.add_parser(
-        "check-fit",
-        help="measure every cached take against its real window (cue start -> "
-             "next cue's start) before assemble; names the ones the assembler "
-             "would compress")
-    pcf.add_argument("output_root")
-    pcf.add_argument("name")
-    pcf.add_argument("--max-factor", type=float, default=1.12, metavar="RATIO",
-                     help="a take longer than window x this fails the check "
-                          "(default 1.12, the length gate's coverage ceiling)")
-    pcf.set_defaults(func=cmd_dub_check_fit)
-
     # verify-takes — ASR round-trip of the synthesized takes
     pvt = dub_sub.add_parser(
         "verify-takes",
-        help="transcribe each cached take back (faster-whisper) and compare "
-             "with its script line; low similarity names the cue to re-synthesize")
+        help="check the synthesized takes before assemble: each take against its "
+             "real window, and each transcribed back against its script line; "
+             "an over-long or drifted take is named")
     pvt.add_argument("output_root")
     pvt.add_argument("name")
     pvt.add_argument("--model", default="large-v3",
@@ -3471,34 +3371,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="check only these cue numbers (default: every take)")
     pvt.add_argument("--device", default="cpu")
     pvt.add_argument("--compute-type", default="int8")
+    pvt.add_argument("--max-factor", type=float, default=1.12, metavar="RATIO",
+                    help="a take longer than its window x this fails the check "
+                         "(default 1.12, the length gate's ceiling)")
     pvt.set_defaults(func=cmd_dub_verify_takes)
-
-    # verify-placement — where each sampled cue's first word starts
-    pvp = dub_sub.add_parser(
-        "verify-placement",
-        help="cut each sampled cue's audio from the dubbed video at the cue's "
-             "start and measure the first word's time; a late or silent cue fails")
-    pvp.add_argument("output_root")
-    pvp.add_argument("name")
-    pvp.add_argument("--every", type=int, default=9, metavar="N",
-                     help="sample every Nth cue (default 9)")
-    pvp.add_argument("--cues", type=int, nargs="*", metavar="N",
-                     help="also sample these cue numbers (the re-synthesized ones)")
-    pvp.add_argument("--model", default="large-v3", help="faster-whisper model (default large-v3)")
-    pvp.add_argument("--device", default="cpu")
-    pvp.add_argument("--compute-type", default="int8")
-    pvp.set_defaults(func=cmd_dub_verify_placement)
-
-    # invalidate — drop cached takes so synth makes them again
-    pin = dub_sub.add_parser(
-        "invalidate",
-        help="delete the cached audio of the given cues so the next synth makes "
-             "them again (for a line edited after its take existed)")
-    pin.add_argument("output_root")
-    pin.add_argument("name")
-    pin.add_argument("--cues", type=int, nargs="+", required=True, metavar="N",
-                     help="cue numbers to drop")
-    pin.set_defaults(func=cmd_dub_invalidate)
 
     # Identity-timeline pipeline (IndexTTS2). Thin wrappers over the
     # package-internal stages/dub/full_dub.py — run as a subprocess via
@@ -3527,6 +3403,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="seconds to space each spawned worker's model load: "
                             "worker k sleeps k*S before loading (IO-thrash guard "
                             "for simultaneous model loads). Default 0.")
+    pdsyn.add_argument("--resynth", type=int, nargs="+", metavar="N",
+                       help="drop the cached audio of these cues first, so they are "
+                            "synthesized again (for lines edited after their takes existed)")
     pdsyn.set_defaults(func=cmd_dub_synth)
 
     pdas = dub_sub.add_parser("assemble",
@@ -3590,6 +3469,15 @@ def build_parser() -> argparse.ArgumentParser:
                            "(repeatable, paired with --group in flag order, "
                            "case-insensitive); guards against a numbering "
                            "shift silently merging the wrong pair")
+    pdmg.add_argument("--plan", action="store_true",
+                      help="group short script lines by rule instead of naming groups: "
+                           "9-24-syllable bands, never across two speakers when "
+                           "dubbed/_reference/speakers.txt exists; the map is rewritten too. "
+                           "Re-run make-srt after")
+    pdmg.add_argument("--max-gap", type=float, default=1.5, metavar="SECONDS",
+                      help="with --plan: max inter-cue pause to merge across (default 1.5)")
+    pdmg.add_argument("--band-max", type=int, default=24, metavar="SYLLABLES",
+                      help="with --plan: max syllables in a merged group (default 24)")
     pdmg.set_defaults(func=cmd_dub_merge)
 
 

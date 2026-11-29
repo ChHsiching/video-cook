@@ -1,4 +1,6 @@
-"""Pre-assemble length check of synthesized takes — `cook dub check-fit`.
+"""Pre-assemble length check of synthesized takes — the fit block of `cook dub verify-takes`.
+
+Also holds `drop_takes`, behind `cook dub synth --resynth`.
 
 The length gate plans from characters and a measured rate; a take's real
 length exists only once it is synthesized. The assembler then compresses

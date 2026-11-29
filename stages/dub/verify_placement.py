@@ -1,4 +1,4 @@
-"""Audio placement check — `cook dub verify-placement`.
+"""Audio placement check — `cook dub verify --placement`.
 
 Assemble writes each take at its cue's start on the original clock, and the
 placement invariant is enforced inside the assembler. The proof an agent can

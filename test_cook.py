@@ -5729,11 +5729,27 @@ class TestVerifySubs:
     def test_cli_emits_json_and_exit_code(self, tmp_path):
         root = tmp_path / "v"
         _clean_release(root, self.ZH, self.EN)
-        report, code = _run_cook_cmd(["verify-subs", str(root), "video"])
-        assert code == 0 and report["ok"] is True and report["mode"] == "bilingual"
-        _srt(root / "subtitle" / "video.bilingual.srt", [])
-        report, code = _run_cook_cmd(["verify-subs", str(root), "video"])
-        assert code == 1 and report["ok"] is False
+        real = cook._import_stage_module
+
+        def loader(stage, script, modname):
+            if script == "verify_burn.py":
+                return type("B", (), {"check": staticmethod(lambda r, n, dub=False, samples=14: {"ok": True, "issues": []})})()
+            return real(stage, script, modname)
+
+        mp = pytest.MonkeyPatch()
+        try:
+            mp.setattr(cook, "_import_stage_module", loader)
+            report, _code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content"])
+            assert report["content"]["subs"]["ok"] is True
+            assert not any(i.startswith("subs:") for i in report["issues"])
+            _srt(root / "subtitle" / "video.bilingual.srt", [])
+            report, code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content"])
+            assert code == 1 and report["content"]["subs"]["ok"] is False
+            assert any(i.startswith("subs: ") for i in report["issues"])
+            report, _code = _run_cook_cmd(["verify-shipment", str(root), "video", "--stage", "dub", "--content"])
+            assert report["content"]["subs"]["mode"] == "dub"
+        finally:
+            mp.undo()
 
 
 def _wav(path: Path, seconds: float) -> None:
@@ -5780,15 +5796,27 @@ class TestCheckFit:
         r = _cf().check(self._root(tmp_path, {1: 9.5}), "video", 30.0)
         assert r["missing"] == [2, 3] and r["ok"] is False
 
-    def test_cli_emits_json_and_exit_code(self, tmp_path, monkeypatch):
+    def test_cli_emits_json_and_exit_code(self, tmp_path):
         root = self._root(tmp_path, {1: 9.5, 2: 11.3, 3: 4.0})
         (root / "raw").mkdir()
         (root / "raw" / "video.raw.mp4").write_bytes(b"x")
-        monkeypatch.setattr(cook, "_ffprobe_duration", lambda p: 30.0)
-        report, code = _run_cook_cmd(["dub", "check-fit", str(root), "video"])
-        assert code == 1 and report["ok"] is False and report["over"][0]["cue"] == 2
-        report, code = _run_cook_cmd(["dub", "check-fit", str(root), "video", "--max-factor", "1.2"])
-        assert code == 0 and report["ok"] is True
+        real = cook._import_stage_module
+
+        def loader(stage, script, modname):
+            if script == "verify_takes.py":
+                return type("T", (), {"check": staticmethod(lambda r, *a, **k: {"ok": True, "low": [], "missing": [], "checked": 3})})()
+            return real(stage, script, modname)
+
+        mp = pytest.MonkeyPatch()
+        try:
+            mp.setattr(cook, "_import_stage_module", loader)
+            mp.setattr(cook, "_ffprobe_duration", lambda p: 30.0)
+            report, code = _run_cook_cmd(["dub", "verify-takes", str(root), "video"])
+            assert code == 1 and report["fit"]["over"][0]["cue"] == 2
+            report, code = _run_cook_cmd(["dub", "verify-takes", str(root), "video", "--max-factor", "1.2"])
+            assert code == 0 and report["ok"] is True and report["fit"]["compressed"][0]["cue"] == 2
+        finally:
+            mp.undo()
 
 
 def _vt():
@@ -5879,6 +5907,11 @@ class TestPlanMergeSpeakers:
         _bm().run(root, "video", log=notes.append)
         assert self._en_cues(root) == ["Yeah. Right. Okay."]
         assert any("ignored" in n for n in notes)
+    def test_cli_plan_flag(self, tmp_path):
+        root = self._root(tmp_path, ["A", "B", "A"])
+        report, code = _run_cook_cmd(["dub", "merge", str(root), "video", "--plan"])
+        assert code == 0 and report["plan"]["groups"] == 3
+        assert self._en_cues(root) == ["Yeah.", "Right.", "Okay."]
 
 
 class TestVerifyShipmentDubStageAndExtras:
@@ -6051,22 +6084,26 @@ class TestVerifyBurn:
         r = vb.check(root, "video")
         assert r["ok"] is True and r["mode"] == "overlay" and r["picture_compared"] is False and calls == []
 
-    def test_cli_emits_json_and_exit_code(self, tmp_path):
+    def test_cli_reports_burn_issues_under_content(self, tmp_path):
         root = _video_root(tmp_path)
+        real = cook._import_stage_module
 
-        class _Stub:
-            def check(self, root, name, dub=False, samples=14):
-                return {"ok": not dub, "mode": "dub" if dub else "bilingual", "issues": ["x"] if dub else []}
+        def loader(stage, script, modname):
+            if script == "verify_subs.py":
+                return type("S", (), {"check": staticmethod(lambda r, n, dub=False, video_seconds=None: {"ok": True, "issues": []})})()
+            if script == "verify_burn.py":
+                return type("B", (), {"check": staticmethod(lambda r, n, dub=False, samples=14: {"ok": not dub, "issues": ["x"] if dub else []})})()
+            return real(stage, script, modname)
 
-        monkeypatch = pytest.MonkeyPatch()
+        mp = pytest.MonkeyPatch()
         try:
-            monkeypatch.setattr(cook, "_import_stage_module", lambda *a: _Stub())
-            report, code = _run_cook_cmd(["verify-burn", str(root), "video"])
-            assert code == 0 and report["ok"] is True
-            report, code = _run_cook_cmd(["verify-burn", str(root), "video", "--dub"])
-            assert code == 1 and report["issues"] == ["x"]
+            mp.setattr(cook, "_import_stage_module", loader)
+            report, _code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content"])
+            assert "burn: x" not in report["issues"]
+            report, _code = _run_cook_cmd(["verify-shipment", str(root), "video", "--stage", "dub", "--content"])
+            assert "burn: x" in report["issues"]
         finally:
-            monkeypatch.undo()
+            mp.undo()
 
 
 def _strip_with_bands(np, Image, bands=((15, 40), (60, 90)), x=(100, 900)):
@@ -6132,23 +6169,29 @@ class TestReviewSheets:
     def test_cli_reports_missing_files(self, tmp_path):
         root = tmp_path / "v"
         root.mkdir()
-        report, code = _run_cook_cmd(["review-sheets", str(root), "video"])
-        assert code == 1 and report["missing"]
+        report, code = _run_cook_cmd(["verify-shipment", str(root), "video", "--sheets"])
+        assert code == 1 and report["content"]["sheets"]["missing"]
 
     def test_cli_stub(self, tmp_path):
         root = _video_root(tmp_path)
+        real = cook._import_stage_module
 
-        class _Stub:
-            def make(self, root, name, dub=False, out=None):
-                return {"ok": True, "sheets": 3, "issues": []}
+        def loader(stage, script, modname):
+            if script == "review_sheets.py":
+                return type("R", (), {"make": staticmethod(lambda r, n, dub=False, out=None: {"ok": True, "sheets": 3, "issues": []})})()
+            if script == "verify_subs.py":
+                return type("S", (), {"check": staticmethod(lambda r, n, dub=False, video_seconds=None: {"ok": True, "issues": []})})()
+            if script == "verify_burn.py":
+                return type("B", (), {"check": staticmethod(lambda r, n, dub=False, samples=14: {"ok": True, "issues": []})})()
+            return real(stage, script, modname)
 
-        monkeypatch = pytest.MonkeyPatch()
+        mp = pytest.MonkeyPatch()
         try:
-            monkeypatch.setattr(cook, "_import_stage_module", lambda *a: _Stub())
-            report, code = _run_cook_cmd(["review-sheets", str(root), "video", "--out", str(tmp_path / "o")])
-            assert code == 0 and report["sheets"] == 3
+            mp.setattr(cook, "_import_stage_module", loader)
+            report, _code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content", "--sheets", str(tmp_path / "o")])
+            assert report["content"]["sheets"]["sheets"] == 3 and report["content"]["subs"]["ok"] is True
         finally:
-            monkeypatch.undo()
+            mp.undo()
 
 
 class TestVerifyPlacement:
@@ -6202,23 +6245,20 @@ class TestVerifyPlacement:
         r = vp.check(root, "video", 12.0, every=2, cues=[2], log=lambda m: None)
         assert r["ok"] is False and r["late"] == [{"cue": 2, "offset": 0.9}] and r["checked"] == 3
 
-    def test_cli_stub(self, tmp_path):
+    def test_cli_stub(self, tmp_path, monkeypatch):
         root = self._root(tmp_path)
         (root / "raw").mkdir()
         (root / "raw" / "video.raw.mp4").write_bytes(b"x")
 
         class _Stub:
-            def check(self, root, name, video_seconds, every, cues, log):
-                return {"ok": False, "late": [{"cue": 4, "offset": 0.5}], "silent": []}
+            def check(self, root, name, video_seconds, every, cues, model=None, log=None):
+                return {"ok": False, "late": [{"cue": 4, "offset": 0.5}], "silent": [], "low_similarity": [], "checked": 3}
 
-        monkeypatch = pytest.MonkeyPatch()
-        try:
-            monkeypatch.setattr(cook, "_import_stage_module", lambda *a: _Stub())
-            monkeypatch.setattr(cook, "_ffprobe_duration", lambda p: 12.0)
-            report, code = _run_cook_cmd(["dub", "verify-placement", str(root), "video"])
-            assert code == 1 and report["late"][0]["cue"] == 4
-        finally:
-            monkeypatch.undo()
+        monkeypatch.setattr(cook, "_import_stage_module", lambda *a: _Stub())
+        monkeypatch.setattr(cook, "_ffprobe_duration", lambda p: 12.0)
+        report, code = _run_cook_cmd(["dub", "verify", str(root), "video", "--placement"])
+        assert code == 1 and report["placement"]["late"][0]["cue"] == 4
+        assert any(i.startswith("placement:") for i in report["issues"])
 
 
 class TestInvalidate:
@@ -6237,10 +6277,12 @@ class TestInvalidate:
         assert not (full / "_segments_fitted" / "sent_0002.wav").exists()
         assert not any((full / "_chunkcache").glob("c0002_*.wav"))
 
-    def test_cli(self, tmp_path):
+    def test_cli(self, tmp_path, monkeypatch):
         root = tmp_path / "v"
         p = root / "dubbed" / "_full" / "_segments" / "sent_0007.wav"
         p.parent.mkdir(parents=True)
         p.write_bytes(b"x")
-        report, code = _run_cook_cmd(["dub", "invalidate", str(root), "video", "--cues", "7"])
-        assert code == 0 and report["dropped"] == [7] and not p.exists()
+        launched = []
+        monkeypatch.setattr(cook, "_run_dub_stage", lambda *a, **k: launched.append(a))
+        _run_cook_cmd(["dub", "synth", str(root), "video", "--resynth", "7"])
+        assert not p.exists() and launched and launched[0][0] == "synth"

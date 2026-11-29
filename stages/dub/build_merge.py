@@ -19,7 +19,7 @@ line when the inter-cue gap <= 1.5s and the group total stays <= 24 syllables
 a longer pause would put one utterance across a moment that should be
 silent; exceeding the band loses the normal-pace advantage.
 
-Usage (`cook dub plan-merge <output-root> <name>`; also runnable directly):
+Usage (`cook dub merge <output-root> <name> --plan`; also runnable directly):
 
 Produces: merged en.full.srt + translations_dub.txt (backups as *.v1.*),
 copies reusable v1 audio into dubbed/_full/_segments at the new indices

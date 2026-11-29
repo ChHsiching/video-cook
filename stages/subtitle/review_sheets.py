@@ -1,4 +1,4 @@
-"""Review contact sheets — `cook review-sheets`.
+"""Review contact sheets — `cook verify-shipment --sheets`.
 
 A full-cue review of a burned video needs every cue's frame. A reviewer that
 extracts its own frames spends millions of tokens on ffmpeg calls; the router
