@@ -4,43 +4,49 @@
 
 Subtitle-stage fixes and pre-gate checks (2026-11 Pi creators run reflux):
 
-- **subtitles: timestamp carry.** `fmt_ts` works in integer milliseconds;
-  the float form printed `00:30:55,1000` for 1855.9995 and the next reader
-  dropped the cue (a whole subtitle line shipped missing once).
+- **subtitles: timestamp carry.** `fmt_ts` works in integer milliseconds.
+  The float form printed `00:30:55,1000` for 1855.9995 and the next reader
+  dropped the cue. A release once shipped with a whole subtitle line missing.
 - **subtitles: malformed timing lines raise.** `read_srt` names the block
-  instead of skipping it; a four-digit millisecond field is refused.
+  instead of skipping it, and refuses a four-digit millisecond field.
   `parse_ts` reads one to four fractional digits as a fraction of a second.
-- **subtitles: shorten keeps a short overrun sentence whole.** A clause with
-  no clause punctuation that ends a sentence and fits the 64-width band is
-  no longer hard-cut; the width cut once split "睡不着觉" | "了。".
+- **subtitles: shorten keeps a short overrun sentence whole.** `shorten` no
+  longer hard-cuts a sentence-ending clause that has no clause punctuation
+  and fits the 64-width band. The width cut once split "睡不着觉" | "了。".
 - **subtitles: Chinese joins carry no space.** merge-short and the biliteral
-  union join two Chinese texts with no separator (a half-width space renders
-  as a gap on screen); a space stays where a side meets an ASCII word.
+  union join two Chinese texts with no separator, because a half-width space
+  renders as a gap on screen. A space stays when one side of the join is an
+  ASCII word.
 - **subtitles: merge-short dedups exact repeats only.** A short cue whose
-  text was a substring of its neighbour was dropped as a repeat (a spoken
-  "对。" after a line containing 对).
-- **verify-subs**: new command. Conservation of the source text through
-  merge-short, every merged cue in order inside the bilingual stream,
-  four-digit timestamps, Chinese cues that strand a particle or a connective
-  without its object, true duplicate cues, width ceilings, the timeline, and
-  the cloud-srt copies against the merged files. `--dub` checks the dub
-  release. Other mid-line cuts are listed without failing.
-- **dub check-fit**: new command. Measures every cached take against its
-  real window (cue start -> next cue's start) before assemble; a take over
-  `--max-factor` (default 1.12) is one the assembler would compress.
-- **dub verify-takes**: new command. Transcribes each cached take back
-  (faster-whisper, default large-v3 on CPU) and compares it with its script
-  line; similarity under `--threshold` (default 0.85) names the cue.
-- **dub plan-merge**: new command wrapping build_merge.py; with
-  `dubbed/_reference/speakers.txt` a group never spans two speakers and the
-  map is rewritten to the merged cue count.
-- **verify-shipment**: `--stage dub` checks the dub release; an unexpected
+  text was a substring of its neighbour was dropped as a repeat, for example
+  a spoken "对。" after a line containing 对.
+- **verify-subs**: new command. It checks that the source text survives
+  merge-short, that every merged cue appears in order inside the bilingual
+  stream, four-digit timestamps, Chinese cues that strand a particle or a
+  connective without its object, true duplicate cues, width ceilings, the
+  timeline, and the cloud-srt copies against the merged files. `--dub`
+  checks the dub release. `verify-subs` lists other mid-line cuts under
+  `midline_cuts` without failing.
+- **dub check-fit**: new command. It measures every cached take against its
+  real window (from the cue start to the next cue's start) before assemble.
+  The assembler would compress any take over `--max-factor` (default 1.12),
+  and the command exits 1 for those.
+- **dub verify-takes**: new command. It transcribes each cached take back
+  (faster-whisper, default large-v3 on CPU) and compares it with the script
+  line. It names any cue whose similarity falls under `--threshold`
+  (default 0.85).
+- **dub plan-merge**: new command that wraps build_merge.py. With
+  `dubbed/_reference/speakers.txt`, a group never spans two speakers, and
+  the command rewrites the map to the merged cue count.
+- **verify-shipment**: `--stage dub` checks the dub release. An unexpected
   video file in `cooked/` is an issue.
-- **make-zh / make-full-srt / dub scan-reference**: new commands over the
-  packaged scripts. The skills already named these three invocations; each
-  was missing from the CLI, so every run reached into the package instead.
-  `scan-reference <root> <name> [--full-band] [--python]` scans
-  `dubbed/vocals.wav` into `dubbed/_reference/`, or `--score … --anchor`.
+- **make-zh / make-full-srt / dub scan-reference**: new commands that wrap
+  the packaged scripts. The skills already named these three commands, but
+  each was missing from the CLI, so every run called the packaged script
+  directly instead. `scan-reference <root> <name> [--full-band] [--python]`
+  scans `dubbed/vocals.wav` into `dubbed/_reference/`. With
+  `--score <takes…> --anchor <clip>` it scores takes against the speaker's
+  real voice.
 
 ## 0.9.3 (2026-11-07)
 
