@@ -2183,7 +2183,7 @@ def cmd_dub_verify(args: argparse.Namespace) -> None:
 
 def cmd_dub_scan_reference(args: argparse.Namespace) -> None:
     """Rank reference-clip windows on dubbed/vocals.wav and cut the top ones
-    into dubbed/_reference/ (cand1.wav …; with --full-band also 48k copies cut
+    into dubbed/_reference/ (cand1.wav …; with --full-band also 48 kHz copies cut
     from raw/<name>.raw.mp4), or --score takes against --anchor. Runs the
     packaged scan_reference.py under --python: its whisper and embedding deps
     live in the IndexTTS2 venv."""
