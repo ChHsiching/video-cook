@@ -20,38 +20,58 @@ Subtitle-stage fixes and pre-gate checks (2026-11 Pi creators run reflux):
 - **subtitles: merge-short dedups exact repeats only.** A short cue whose
   text was a substring of its neighbour was dropped as a repeat, for example
   a spoken "对。" after a line containing 对.
-- **verify-shipment --content / --sheets**: `--content` also reconciles the
-  subtitle text with its sources (the source text survives merge-short, every
-  merged cue appears in order inside the bilingual stream, four-digit
-  timestamps, Chinese cues that strand a particle or a connective without its
-  object, true duplicate cues, width ceilings, the timeline, and the cloud-srt
-  copies against the merged files; `--stage dub` checks the dub release; other
-  mid-line cuts are listed under `midline_cuts` without failing) and compares
-  the picture area with the raw at instants spread over the video.
-  `--sheets` also cuts one frame per cue into review contact sheets under
-  `<root>/_review/` and checks every strip's layout. Each of these used to be
-  a hand-run procedure; a reviewer that extracted its own frames spent 4M
-  tokens on one gate.
-- **dub verify-takes**: new command. It measures every cached take against its
-  real window (from the cue start to the next cue's start) and transcribes each
-  take back (faster-whisper, default large-v3 on CPU) against its script line.
-  It names any take the assembler would compress by more than `--max-factor`
-  (default 1.12) and any cue whose similarity falls under `--threshold`
-  (default 0.85).
-- **dub verify --placement**: new option. It cuts each sampled cue's audio
-  from the dubbed video starting exactly at the cue's start and measures the
-  first word's time. A late or silent cue fails.
-- **dub synth --resynth N…**: new option. It drops the cached take and chunks
-  of the given cues so they are synthesized again.
-- **dub merge --plan**: new option that runs the build_merge planner. With
-  `dubbed/_reference/speakers.txt`, a group never spans two speakers, and the
-  map is rewritten to the merged cue count.
-- **verify-shipment**: `--stage dub` checks the dub release. An unexpected
-  video file in `cooked/` is an issue.
+- **verify-shipment --text-only, --content, --sheets**: three content options.
+  Every check block reports `ok` and `issues`, a list of strings that name the
+  cue or file, and the command lists each finding under its block's name.
+  `--text-only` reconciles the subtitle text with its sources and checks
+  nothing else. It needs no burned video, so it runs before a burn and while
+  an encode is still running. `--content` adds a comparison of the burned
+  video with the raw: its duration, its frame count, and the picture area at
+  instants spread over the video. `--sheets` also cuts one frame per cue into
+  review contact sheets under `<root>/_review/` and checks the layout of every
+  strip. The text check fails on a source line lost in merge-short, a merged
+  cue out of order in the bilingual stream, a malformed timing line, a
+  four-digit timestamp, a Chinese cue that strands a particle or a connective
+  without its object, a true duplicate cue, a line over the width ceiling, a
+  cue that ends before it starts, a cue that overlaps the previous cue, a cue
+  that runs past the video's end, or a cloud-srt copy that differs from the
+  merged file. Other mid-line cuts are listed under `midline_cuts` without
+  failing. A cue that ends on 对, 和, 给 or 让 does not count as a dangling
+  connective, because those four often close a clause as a verb. Each of these
+  checks used to be a hand-run procedure. A reviewer that extracted its own
+  frames once spent 4 million tokens on one gate.
+- **dub verify-takes**: new command with two blocks. The `fit` block asks the
+  assembler's own rule for every cached take: the window, which runs from the
+  cue start to the next cue's start, and the factor above which the fit pass
+  speeds a take up. It names each take over `--max-factor` (default 1.12, the
+  length gate's ceiling) and each cue without a usable take. The `low` block
+  transcribes each take back with faster-whisper (large-v3 on CPU by default)
+  and compares the text with its script line. It names each take under
+  `--threshold` (default 0.85). An input the check cannot read becomes an
+  issue in the report. It used to end the command with a traceback.
+- **dub verify --placement**: new option. For every cue it measures, on the
+  dub track, the time from the cue's start to the first frame that carries
+  speech, at the assembler's own silence threshold. A cue whose speech starts
+  more than 0.35 s late, or not at all, fails. The check runs over all cues in
+  seconds and needs numpy only. A placement check that cannot run leaves the
+  file report in the output. It used to end the command and drop the report.
+- **dub verify**: a speakers run is checked for its own reference clips. With
+  `dubbed/_reference/speakers.txt` the command asks for `ref_<speaker>.wav`
+  per speaker, the rule synth's prerequisite check already applies. It used
+  to demand `ref.wav` from every run, so a speakers run could never exit 0.
+- **dub synth --resynth N…**: new option. It drops the cached take, its fitted
+  copy and its chunks of the given cues, so they are synthesized again.
+- **dub merge --plan**: new option that runs the merge planner. When
+  `dubbed/_reference/speakers.txt` exists, a group never spans two speakers,
+  and the planner rewrites the map to the merged cue count. A line count that
+  differs between `en.full.srt` and `translations_dub.txt` refuses the plan
+  before anything is written.
+- **verify-shipment**: `--stage dub` checks the dub release. A stray video in
+  `cooked/` is an issue.
 - **make-zh / make-full-srt / dub scan-reference**: new commands that wrap
   the packaged scripts. The skills already named these three commands, but
-  each was missing from the CLI, so every run called the packaged script
-  directly instead. `scan-reference <root> <name> [--full-band] [--python]`
+  each was missing from the CLI. Every run therefore called the packaged
+  script directly. `scan-reference <root> <name> [--full-band] [--python]`
   scans `dubbed/vocals.wav` into `dubbed/_reference/`. With
   `--score <takes…> --anchor <clip>` it scores takes against the speaker's
   real voice.

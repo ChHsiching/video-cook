@@ -1,67 +1,65 @@
-"""Review contact sheets — `cook verify-shipment --sheets`.
+"""Review contact sheets, the sheets block of `cook verify-shipment --sheets`.
 
-A full-cue review of a burned video needs every cue's frame. A reviewer that
-extracts its own frames spends millions of tokens on ffmpeg calls; the router
-cuts them once instead. For every cue of the burned bilingual SRT this module
-takes the frame at the cue's midpoint, crops the subtitle bar, scales it to
-1120 px wide, labels it with the cue number and times, and stacks ten strips
-into one JPEG sheet.
+A full-cue review of a burned video needs every cue's frame. For every cue of
+the burned bilingual SRT this module takes the frame at the cue's midpoint,
+crops the subtitle bar, scales it to 1120 px wide, labels it with the cue
+number and times, and stacks ten strips into one JPEG sheet.
 
-The same strips feed a layout check no reader should spend attention on: each
-strip's rows of ink are counted, and the count is compared with what the cue's
-text predicts (a two-line cue draws two or three bands — English wraps to two
-lines — so four bands mean the Chinese line folded, one means a layer never
-rendered). Strips are also checked for ink touching the bar's edges, which is
-what a clipped or out-of-bounds line looks like.
+The same strips feed a layout check: each strip's rows of ink are counted and
+compared with what the cue's text predicts (a two-line cue draws two or three
+bands, since English wraps to two lines), and ink touching the bar's edges is
+reported, which is what a clipped or out-of-bounds line looks like.
 
-FUNCTIONS ONLY — the CLI lives in cook. Needs Pillow and numpy (pip install
+FUNCTIONS ONLY, the CLI lives in cook. Needs Pillow and numpy (pip install
 video-cook[review]) and ffmpeg on PATH.
 """
 from __future__ import annotations
 
+import importlib.util
 import io
-import re
 import subprocess
-import unicodedata
 from pathlib import Path
+
+
+def _stage(stage: str, script: str):
+    """A module shipped under stages/, loaded by file path as cook loads stages."""
+    path = Path(__file__).resolve().parent.parent / stage / script
+    spec = importlib.util.spec_from_file_location(f"cook_stages_{stage}_{script[:-3]}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+subtitles = _stage("subtitle", "subtitles.py")
+verify_burn = _stage("subtitle", "verify_burn.py")
 
 SHEET_WIDTH = 1120
 PER_SHEET = 10
-HEAD_PX = 20            # label strip above each bar
-INK = 100               # a pixel brighter than this counts as ink
-MIN_PIXELS = 2          # a row (or column) needs this many ink pixels to count as drawn
-MERGE_GAP = 3           # ink runs at most this many blank rows apart are one text line
+LABEL_PX = 20               # label strip above each bar
+INK = 100                   # a pixel brighter than this counts as ink
+DRAWN_PIXELS = 2            # ink pixels a row or column needs to count as drawn
+MERGE_GAP = 3               # blank rows at most this many apart belong to one text line
+TWO_LINE_BANDS = (2, 3)     # ink bands a two-line cue may draw: its two lines, or three when English wraps
 # Margins in the 128-px-high strip of a 1920-wide frame with a 220-px bar; other
 # bar heights scale with the strip.
 REF_STRIP_H = 128
 TOP_MIN, BOTTOM_MIN, X_MIN, X_MAX = 8, 12, 35, 1084
-
-_TIMING = re.compile(r"(\d+:\d\d:\d\d[,.]\d{1,4})\s*-->\s*(\d+:\d\d:\d\d[,.]\d{1,4})(?=\s|$)")
-
-
-def has_cjk(s: str) -> bool:
-    return any(unicodedata.east_asian_width(c) in "WF" for c in s)
-
-
-def _seconds(ts: str) -> float:
-    h, m, r = ts.strip().split(":")
-    s, ms = re.split(r"[,.]", r)
-    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 10 ** len(ms)
+ZH_SLOT = (0.08, 0.38)      # share of the strip's height where the Chinese line sits
+OVERLAY_SHARE = 0.2         # overlay mode: the subtitles sit in the lower fifth of the frame
 
 
 def load_cues(srt: Path) -> list[tuple[int, float, float, list[str]]]:
-    """(number, start, end, lines) per cue; a malformed timing line raises."""
-    out = []
-    raw = srt.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    for block in re.split(r"\n\s*\n", raw.strip()):
-        lines = [l for l in block.split("\n") if l.strip()]
-        if len(lines) < 3:
-            continue
-        m = _TIMING.match(lines[1].strip())
-        if not m:
-            raise ValueError(f"{srt.name}: cue {lines[0]} has a malformed timing line: {lines[1]!r}")
-        out.append((int(lines[0]), _seconds(m.group(1)), _seconds(m.group(2)), lines[2:]))
-    return out
+    """(number, start, end, lines) per cue; a malformed timing line raises and
+    names the cue."""
+    return [(n, start, end, lines)
+            for n, (start, end, lines) in enumerate(subtitles.read_srt(srt), 1)]
+
+
+def language(lines: list[str]) -> str:
+    """`ZH+EN`, `ZH` or `EN`: which layers a cue's lines hold."""
+    has_zh = any(subtitles.has_cjk(x) for x in lines)
+    has_en = any(x and not subtitles.has_cjk(x) for x in lines)
+    return "ZH+EN" if has_zh and has_en else "ZH" if has_zh else "EN"
 
 
 def video_geometry(video: Path) -> tuple[int, int]:
@@ -84,79 +82,56 @@ def bar_strip(video: Path, t: float, width: int, bar_h: int, top: int):
     return Image.open(io.BytesIO(r.stdout)).convert("RGB")
 
 
-def ink_bands(strip):
-    """Row bands of ink in a grayscale strip: [[first_row, last_row], ...],
-    runs at most MERGE_GAP blank rows apart merged into one text line."""
+def strip_problem(cue_lines: list[str], gray, strip_h: int) -> str | None:
+    """What is wrong with one strip's layout, or None. `gray` is the strip as
+    a (height, width) array of luminance."""
     import numpy as np
-    ink = strip > INK
-    rowhas = ink.sum(axis=1) >= MIN_PIXELS
-    idx = [int(y) for y in np.where(rowhas)[0]]
-    if not idx:
-        return [], None, None
-    raw, start, prev = [], idx[0], idx[0]
-    for y in idx[1:]:
-        if y - prev > 1:
-            raw.append([start, prev])
-            start = y
-        prev = y
-    raw.append([start, prev])
-    bands = [raw[0]]
-    for s0, e0 in raw[1:]:
-        if s0 - bands[-1][1] - 1 <= MERGE_GAP:
-            bands[-1][1] = e0
-        else:
-            bands.append([s0, e0])
-    colhas = ink.sum(axis=0) >= MIN_PIXELS
-    xs = [int(x) for x in np.where(colhas)[0]]
-    zh_slot = bool(ink[int(0.08 * strip.shape[0]):int(0.38 * strip.shape[0])].sum() >= MIN_PIXELS)
-    return bands, (xs[0], xs[-1]), zh_slot
-
-
-def layout_issue(cue_lines: list[str], bands, x_range, zh_slot, strip_h: int) -> str | None:
-    """What is wrong with one strip's layout, or None."""
-    scale = strip_h / REF_STRIP_H
-    n_lines = sum(1 for x in cue_lines if x)
-    has_zh = any(has_cjk(x) for x in cue_lines)
-    if not bands:
+    ink = gray > INK
+    rows = np.where(ink.sum(axis=1) >= DRAWN_PIXELS)[0]
+    if not len(rows):
         return "no ink on the bar"
-    n = len(bands)
-    if n_lines >= 2 and n not in (2, 3):
-        return f"{n} ink bands for a two-line cue (four or more: the Chinese line folded; one: a layer did not render)"
-    if n_lines == 1 and n > 2:
-        return f"{n} ink bands for a one-line cue"
-    if n_lines >= 2 and has_zh and not zh_slot:
+    bands: list[list[int]] = []
+    for y in (int(v) for v in rows):
+        if bands and y - bands[-1][1] - 1 <= MERGE_GAP:
+            bands[-1][1] = y
+        else:
+            bands.append([y, y])
+    n_lines = sum(1 for line in cue_lines if line)
+    if n_lines >= 2 and len(bands) not in TWO_LINE_BANDS:
+        return (f"{len(bands)} ink bands for a two-line cue (four or more: the Chinese line folded; "
+                f"one: a layer did not render)")
+    if n_lines == 1 and len(bands) > 2:
+        return f"{len(bands)} ink bands for a one-line cue"
+    if n_lines >= 2 and language(cue_lines) == "ZH+EN" \
+            and ink[int(ZH_SLOT[0] * strip_h):int(ZH_SLOT[1] * strip_h)].sum() < DRAWN_PIXELS:
         return "no ink in the Chinese line's slot"
-    top = bands[0][0]
-    bottom = strip_h - 1 - bands[-1][1]
-    if top < TOP_MIN * scale:
-        return f"ink {top} rows from the top edge"
-    if bottom < BOTTOM_MIN * scale:
-        return f"ink {bottom} rows from the bottom edge"
-    if x_range[0] < X_MIN or x_range[1] > X_MAX:
-        return f"ink spans {x_range[0]}..{x_range[1]} of {SHEET_WIDTH} (margins {X_MIN}..{X_MAX})"
+    scale = strip_h / REF_STRIP_H
+    if bands[0][0] < TOP_MIN * scale:
+        return f"ink {bands[0][0]} rows from the top edge"
+    if strip_h - 1 - bands[-1][1] < BOTTOM_MIN * scale:
+        return f"ink {strip_h - 1 - bands[-1][1]} rows from the bottom edge"
+    cols = np.where(ink.sum(axis=0) >= DRAWN_PIXELS)[0]
+    if cols[0] < X_MIN or cols[-1] > X_MAX:
+        return f"ink spans {cols[0]}..{cols[-1]} of {SHEET_WIDTH} (margins {X_MIN}..{X_MAX})"
     return None
 
 
 def make(root: Path, name: str, dub: bool = False, out: Path | None = None) -> dict:
-    """Cut the sheets and run the layout check. `issues` lists layout problems
-    as {cue, problem}; `ok` is False when any is found."""
+    """Cut the sheets and run the layout check. `issues` names each cue whose
+    strip has a layout problem."""
     from PIL import Image, ImageDraw
+    import numpy as np
 
-    if dub:
-        srt = root / "dubbed" / "_full" / "dubbing.bilingual.srt"
-        video = root / "cooked" / f"{name}.dubbed.mp4"
-    else:
-        srt = root / "subtitle" / f"{name}.bilingual.srt"
-        bar_mp4 = root / "cooked" / f"{name}.cooked.bar.mp4"
-        video = bar_mp4 if bar_mp4.is_file() else root / "cooked" / f"{name}.cooked.mp4"
+    srt = (root / "dubbed" / "_full" / "dubbing.bilingual.srt") if dub else (root / "subtitle" / f"{name}.bilingual.srt")
+    video = verify_burn.burned_video(root, name, dub)
     missing = [str(p) for p in (srt, video) if not p.is_file()]
     if missing:
-        return {"ok": False, "missing": missing, "issues": [], "sheets": [], "cues": 0}
+        return {"ok": False, "issues": [f"missing: {m}" for m in missing], "sheets": [], "cues": 0, "kinds": {}}
     cues = load_cues(srt)
     width, height = video_geometry(video)
     raw = root / "raw" / f"{name}.raw.mp4"
     raw_h = video_geometry(raw)[1] if raw.is_file() else height
-    bar_h = height - raw_h if height > raw_h else int(height * 0.2)   # overlay mode: the lower fifth carries the subtitles
+    bar_h = height - raw_h if height > raw_h else int(height * OVERLAY_SHARE)
     top = height - bar_h
 
     out_dir = out or (root / "_review" / ("sheets_dub" if dub else "sheets"))
@@ -164,33 +139,29 @@ def make(root: Path, name: str, dub: bool = False, out: Path | None = None) -> d
     for old in out_dir.glob("sheet_*.jpg"):
         old.unlink()
 
-    import numpy as np
-    rows, issues, kinds = [], [], {"both": 0, "en_only": 0, "zh_only": 0}
+    rows, issues, kinds = [], [], {}
     strip_h = None
-    for n, a, e, lines in cues:
-        strip = bar_strip(video, (a + e) / 2, width, bar_h, top)
+    for cue, start, end, lines in cues:
+        strip = bar_strip(video, (start + end) / 2, width, bar_h, top)
         if strip_h is None:
             strip_h = strip.size[1]
-        gray = np.asarray(strip.convert("L"))
-        bands, x_range, zh_slot = ink_bands(gray)
-        problem = layout_issue(lines, bands, x_range, zh_slot, strip_h)
+        lang = language(lines)
+        kinds[lang] = kinds.get(lang, 0) + 1
+        problem = strip_problem(lines, np.asarray(strip.convert("L")), strip_h)
         if problem:
-            issues.append({"cue": n, "problem": problem})
-        has_zh = any(has_cjk(x) for x in lines)
-        kinds["both" if has_zh and any(not has_cjk(x) for x in lines) else "zh_only" if has_zh else "en_only"] += 1
-        row = Image.new("RGB", (SHEET_WIDTH, HEAD_PX + strip.size[1]), (40, 40, 40))
-        ImageDraw.Draw(row).text((6, 4), f"cue {n}   {a:9.2f}s - {e:9.2f}s   "
-                              f"[{'ZH+EN' if has_zh and any(not has_cjk(x) for x in lines) else 'ZH' if has_zh else 'EN'}]",
-                              fill=(255, 255, 0))
-        row.paste(strip, (0, HEAD_PX))
+            issues.append(f"cue {cue}: {problem}")
+        row = Image.new("RGB", (SHEET_WIDTH, LABEL_PX + strip.size[1]), (40, 40, 40))
+        ImageDraw.Draw(row).text((6, 4), f"cue {cue}   {start:9.2f}s - {end:9.2f}s   [{lang}]",
+                                 fill=(255, 255, 0))
+        row.paste(strip, (0, LABEL_PX))
         rows.append(row)
 
     sheets = []
     for i in range(0, len(rows), PER_SHEET):
         chunk = rows[i:i + PER_SHEET]
-        sheet = Image.new("RGB", (SHEET_WIDTH, (HEAD_PX + strip_h) * len(chunk)), (0, 0, 0))
+        sheet = Image.new("RGB", (SHEET_WIDTH, (LABEL_PX + strip_h) * len(chunk)), (0, 0, 0))
         for k, row in enumerate(chunk):
-            sheet.paste(row, (0, k * (HEAD_PX + strip_h)))
+            sheet.paste(row, (0, k * (LABEL_PX + strip_h)))
         path = out_dir / f"sheet_{i // PER_SHEET + 1:02d}.jpg"
         sheet.save(path, quality=88)
         sheets.append(path.name)

@@ -1185,6 +1185,31 @@ def _run_stage_argv(mod, argv: list[str], stage: str) -> None:
             _die(str(e.code), obj={"stage": stage})
 
 
+# A check block (a stage module's check() or make()) returns
+# {"ok": bool, "issues": [str, ...], ...details}: `issues` holds one string per
+# finding, naming the cue or file, and `ok` is False when it is non-empty.
+# Whatever stops the check before it can report becomes its single issue.
+_CHECK_ERRORS = (ImportError, RuntimeError, ValueError, OSError, AssertionError)
+
+
+def _run_check(entry, *args, **kwargs) -> dict:
+    try:
+        return entry(*args, **kwargs)
+    except FileNotFoundError as e:
+        if e.filename in ("ffmpeg", "ffprobe"):
+            return {"ok": False, "issues": [f"{e.filename} is not on PATH; cook needs ffmpeg "
+                                            f"(run cook doctor)"]}
+        return {"ok": False, "issues": [str(e)]}
+    except _CHECK_ERRORS as e:
+        return {"ok": False, "issues": [str(e)]}
+
+
+def _fold_check(name: str, report: dict, issues: list[str]) -> None:
+    """Add a check block's findings to a command's issue list, each prefixed
+    with the block's name."""
+    issues += [f"{name}: {s}" for s in report["issues"]]
+
+
 def _import_full_dub_module():
     """Import the packaged dub stage module (stages/dub/full_dub.py) for its
     pure helpers (synth_bands — the multi-worker band split). The module
@@ -1769,9 +1794,13 @@ def _dp_align(en_cues: list[tuple[str, str]],
 # Subcommand: verify-shipment — check the full release set exists
 # ============================================================================
 
+# The stages of the bilingual release; the dub release is checked by name.
+DEFAULT_STAGES = ("raw", "transcript", "subtitle", "cloud-srt", "cooked", "root")
+
+
 def cmd_verify_shipment(args: argparse.Namespace) -> None:
     """Verify the full release set is present for a cooked video. Optionally
-    restrict to a stage (--stage download/transcript/subtitle/cooked/cloud-srt).
+    restrict to a stage (--stage raw/transcript/subtitle/cloud-srt/cooked/root/dub).
 
     Exit 0 = everything present. Exit 1 = something missing (agent should go
     back and produce it before reporting the pipeline done)."""
@@ -1833,9 +1862,11 @@ def cmd_verify_shipment(args: argparse.Namespace) -> None:
     if args.stage:
         if args.stage not in release_set:
             _die(f"unknown stage: {args.stage}. Valid: {list(release_set)}")
-        stages = {args.stage}
+        stages = (args.stage,)
     else:
-        stages = set(release_set) - {"dub"}
+        stages = DEFAULT_STAGES
+    if args.text_only:
+        stages = ()
 
     present, missing = [], []
     for stage in stages:
@@ -1865,7 +1896,7 @@ def cmd_verify_shipment(args: argparse.Namespace) -> None:
     # raw stage: source.json must be valid JSON with a title (not the 3-byte
     # "NA" that yt-dlp's broken %(all)j template used to write), and the
     # thumbnail must be a real jpg (not a webp that conversion failed on).
-    if not args.stage or args.stage == "raw":
+    if not args.text_only and (not args.stage or args.stage == "raw"):
         src_json = _raw(root, name, ".source.json")
         if src_json.exists():
             import json as _json
@@ -1882,7 +1913,7 @@ def cmd_verify_shipment(args: argparse.Namespace) -> None:
                 head = f.read(4)
             if head[:4] == b"RIFF":
                 issues.append(f"{thumb.name} is actually webp, not jpg — conversion failed")
-    if not args.stage or args.stage == "cooked":
+    if not args.text_only and (not args.stage or args.stage == "cooked"):
         if cooked_mp4.exists():
             raw_dur = _ffprobe_duration(_raw(root, name, ".raw.mp4"))
             cooked_dur = _ffprobe_duration(cooked_mp4)
@@ -1901,48 +1932,32 @@ def cmd_verify_shipment(args: argparse.Namespace) -> None:
                     f"dubbed video suspiciously short: raw={raw_dur:.1f}s "
                     f"dubbed={dubbed_dur:.1f}s"
                 )
-        # cooked/ is the hand-off folder: a superseded burn or a scratch
-        # capture left beside the release is one more file for the user to
-        # tell apart (seven mp4s sat there at one hand-off).
+        # cooked/ is the hand-off folder: a superseded burn left beside the
+        # release is one more file for the user to tell apart.
         keep = {cooked_overlay.resolve(), cooked_bar.resolve(), dubbed_mp4.resolve()}
         extra = sorted(p.name for p in (root / "cooked").glob("*.mp4") if p.resolve() not in keep)
         if extra:
             issues.append("unexpected video files in cooked/: " + ", ".join(extra)
-                          + " — move superseded burns out of cooked/")
+                          + ". Move superseded burns out of cooked/")
 
-    # --content: the subtitle text against its sources and the picture area
-    # against the raw; --sheets: also the review contact sheets with a layout
-    # check on every strip. Off by default — the file checks alone are what
-    # "is everything here" asks.
     content: dict[str, Any] = {}
-    if getattr(args, "content", False) or getattr(args, "sheets", None) is not None:
+    if args.text_only or args.content or args.sheets is not None:
         dub = args.stage == "dub"
+        load = _import_stage_module
         raw_mp4 = _raw(root, name, ".raw.mp4")
-        vs = _import_stage_module("subtitle", "verify_subs.py", "cook_stages_verify_subs")
-        try:
-            content["subs"] = vs.check(root, name, dub=dub,
-                                       video_seconds=_ffprobe_duration(raw_mp4) if raw_mp4.exists() else None)
-        except (ValueError, OSError) as e:
-            content["subs"] = {"ok": False, "issues": [{"check": "parse", "detail": str(e)}], "missing": []}
-        subs = content["subs"]
-        issues += [f"subs: missing {m}" for m in subs.get("missing", [])]
-        issues += [f"subs: {i['detail']}" for i in subs.get("issues", [])]
-        vb = _import_stage_module("subtitle", "verify_burn.py", "cook_stages_verify_burn")
-        try:
-            content["burn"] = vb.check(root, name, dub=dub)
-        except (RuntimeError, ImportError, OSError) as e:
-            content["burn"] = {"ok": False, "issues": [f"{e}"]}
-        issues += [f"burn: {i}" for i in content["burn"].get("issues", [])]
-        issues += [f"burn: missing {m}" for m in content["burn"].get("missing", [])]
-        if getattr(args, "sheets", None) is not None:
-            rs = _import_stage_module("subtitle", "review_sheets.py", "cook_stages_review_sheets")
-            out = Path(args.sheets).resolve() if isinstance(args.sheets, str) else None
-            try:
-                content["sheets"] = rs.make(root, name, dub=dub, out=out)
-            except (RuntimeError, ValueError, ImportError, OSError) as e:
-                content["sheets"] = {"ok": False, "issues": [{"cue": None, "problem": str(e)}], "missing": []}
-            issues += [f"sheets: missing {m}" for m in content["sheets"].get("missing", [])]
-            issues += [f"sheets: cue {i.get('cue')}: {i['problem']}" for i in content["sheets"].get("issues", [])]
+        seconds = _ffprobe_duration(raw_mp4) if raw_mp4.is_file() else 0.0
+        content["subs"] = _run_check(
+            load("subtitle", "verify_subs.py", "cook_stages_verify_subs").check,
+            root, name, dub=dub, video_seconds=seconds or None)
+        if not args.text_only:
+            content["burn"] = _run_check(
+                load("subtitle", "verify_burn.py", "cook_stages_verify_burn").check, root, name, dub=dub)
+            if args.sheets is not None:
+                rs = load("subtitle", "review_sheets.py", "cook_stages_review_sheets")
+                out = Path(args.sheets).resolve() if isinstance(args.sheets, str) else None
+                content["sheets"] = _run_check(rs.make, root, name, dub=dub, out=out)
+        for key, rep in content.items():
+            _fold_check(key, rep, issues)
     report = {
         "ok": not missing and not issues,
         "output_root": str(root),
@@ -1958,36 +1973,16 @@ def cmd_verify_shipment(args: argparse.Namespace) -> None:
 
 
 # ============================================================================
-# Subcommand: verify-subs — the subtitle text survived its three rewrites
-# ============================================================================
-
-# ============================================================================
-# Subcommands: make-zh / make-full-srt — thin shells over the packaged
+# Subcommands: make-zh / make-full-srt: thin shells over the packaged
 # subtitle stage scripts, loaded in-process (standard library only)
 # ============================================================================
-
-def _run_stage_main(mod, script: str, argv: list[str]) -> None:
-    """Run a packaged stage script's main() with a synthetic argv. Its prose
-    goes to stderr; a sys.exit(message) becomes cook's JSON error."""
-    import contextlib
-    old = sys.argv
-    sys.argv = [script] + argv
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            mod.main()
-    except SystemExit as e:
-        if e.code:
-            _die(str(e.code), obj={"stage": script})
-    finally:
-        sys.argv = old
-
 
 def cmd_make_zh(args: argparse.Namespace) -> None:
     """Write transcript/<name>.zh.srt: the lines of translations.txt laid on
     en.srt's timestamps (line N = cue N; the counts must match)."""
     root = _video_dir(args.output_root)
     mod = _import_stage_module("subtitle", "make_zh.py", "cook_stages_make_zh")
-    _run_stage_main(mod, "make_zh.py", [str(root), args.name])
+    _run_stage_argv(mod, [str(root), args.name], "make-zh")
     zh = root / "transcript" / f"{args.name}.zh.srt"
     if not zh.is_file():
         _die(f"make-zh wrote nothing to {zh}", obj={"stage": "make-zh"})
@@ -1997,10 +1992,10 @@ def cmd_make_zh(args: argparse.Namespace) -> None:
 
 def cmd_make_full_srt(args: argparse.Namespace) -> None:
     """Write transcript/<name>.en.full.srt: en.srt's fragment cues merged at
-    sentence-ending punctuation — the transcript video-dubbing synthesizes from."""
+    sentence-ending punctuation, the transcript video-dubbing synthesizes from."""
     root = _video_dir(args.output_root)
     mod = _import_stage_module("subtitle", "make_full_srt.py", "cook_stages_make_full_srt")
-    _run_stage_main(mod, "make_full_srt.py", [str(root), args.name])
+    _run_stage_argv(mod, [str(root), args.name], "make-full-srt")
     out = root / "transcript" / f"{args.name}.en.full.srt"
     if not out.is_file():
         _die(f"make-full-srt wrote nothing to {out}", obj={"stage": "make-full-srt"})
@@ -2127,27 +2122,22 @@ def cmd_dub_verify(args: argparse.Namespace) -> None:
     name = args.name
     dubbed_dir = _dubbed_dir(root)
 
-    # NOTE: full_dub.py writes its working files under dubbed/_full/ and the
-    # final video under cooked/<name>.dubbed.mp4 — NOT under dubbed/ directly.
-    # The earlier version of this check looked for dubbed/dub.wav and
-    # dubbed/<name>.dubbed.mp4, which produced false "missing" reports.
     required = {
         "vocals.wav": dubbed_dir / "vocals.wav",
         "no_vocals.wav": dubbed_dir / "no_vocals.wav",
         "dub.wav": dubbed_dir / "_full" / "dub.wav",
         "dubbed_mp4": _cooked(root, name, ".dubbed.mp4"),
-        "ref.wav": dubbed_dir / "_reference" / "ref.wav",
-        # ref.txt only exists when extract_reference.py wrote it; the
-        # scan_reference.py path (SKILL.md Step 2) does not produce one.
-        "ref.txt (optional)": dubbed_dir / "_reference" / "ref.txt",
     }
+    # The reference clips synth used: ref.wav, or ref_<speaker>.wav per speaker
+    # when speakers.txt exists, by the rule synth's own prerequisite check applies.
+    required.update({spec["rel"]: root / spec["rel"] for spec in _dub_prereqs(root)["synth"]
+                     if spec["rel"].startswith("dubbed/_reference/")})
 
     present, missing = [], []
     for label, path in required.items():
-        optional = "optional" in label
         if path.exists() and path.stat().st_size > 0:
             present.append(label)
-        elif not optional:
+        else:
             missing.append(label)
 
     issues = []
@@ -2169,20 +2159,11 @@ def cmd_dub_verify(args: argparse.Namespace) -> None:
                 issues.append(f"dub.wav duration off: raw={raw_dur:.1f}s dub={dub_dur:.1f}s")
 
     placement: dict[str, Any] | None = None
-    if getattr(args, "placement", False):
-        import importlib.util
-        if importlib.util.find_spec("faster_whisper") is None or importlib.util.find_spec("soundfile") is None:
-            _die("faster_whisper or soundfile is not installed — the placement check "
-                 "transcribes the dubbed audio. They come with the whisperx install of "
-                 "the shared environment (video-subtitle Step 0).", obj={"stage": "verify"})
+    if args.placement:
         vp = _import_stage_module("dub", "verify_placement.py", "cook_stages_dub_verify_placement")
-        try:
-            placement = vp.check(root, name, _ffprobe_duration(_raw(root, name, ".raw.mp4")), args.every,
-                                 sorted(set(args.cues)) if args.cues else None, model=args.model, log=_log)
-        except (RuntimeError, FileNotFoundError, ValueError) as e:
-            _die(str(e), obj={"stage": "verify"})
-        if not placement["ok"]:
-            issues.append(f"placement: {len(placement['late'])} late and {len(placement['silent'])} silent cues")
+        placement = _run_check(vp.check, root, name,
+                               cues=sorted(set(args.cues)) if args.cues else None, log=_log)
+        _fold_check("placement", placement, issues)
     report = {
         "ok": not missing and not issues,
         "output_root": str(root),
@@ -2198,14 +2179,12 @@ def cmd_dub_verify(args: argparse.Namespace) -> None:
 
 # ----------------------------------------------------------------------------
 # dub subcommands: scan-reference / verify-takes
-# Light checks in cook's own python, loaded in-process like measure-rate;
-# scan-reference launches its packaged script under --python.
 # ----------------------------------------------------------------------------
 
 def cmd_dub_scan_reference(args: argparse.Namespace) -> None:
     """Rank reference-clip windows on dubbed/vocals.wav and cut the top ones
     into dubbed/_reference/ (cand1.wav …; with --full-band also 48k copies cut
-    from raw/<name>.raw.mp4) — or --score takes against --anchor. Runs the
+    from raw/<name>.raw.mp4), or --score takes against --anchor. Runs the
     packaged scan_reference.py under --python: its whisper and embedding deps
     live in the IndexTTS2 venv."""
     py_bin = getattr(args, "python", None) or sys.executable
@@ -2219,7 +2198,7 @@ def cmd_dub_scan_reference(args: argparse.Namespace) -> None:
         root = _video_dir(args.output_root)
         vocals = _dubbed_dir(root) / "vocals.wav"
         if not vocals.exists():
-            _die(f"vocals.wav not found: {vocals} — run cook dub separate first",
+            _die(f"vocals.wav not found: {vocals}. Run cook dub separate first",
                  obj={"stage": "scan-reference"})
         out = _dubbed_dir(root) / "_reference"
         out.mkdir(parents=True, exist_ok=True)
@@ -2236,29 +2215,21 @@ def cmd_dub_scan_reference(args: argparse.Namespace) -> None:
     _emit_json({"ok": True, "stage": "scan-reference", **result, "candidates": wavs})
 
 def cmd_dub_verify_takes(args: argparse.Namespace) -> None:
-    """Transcribe each cached take back and compare it with its script line.
-    Exit 1 when a take's similarity is under --threshold (or a take is
-    missing): re-synthesize those cues."""
-    import importlib.util
+    """Check the synthesized takes two ways: each against its window (`fit`)
+    and each transcribed back against its script line (`low`). Exit 1 names
+    the cues to re-synthesize."""
     root = _video_dir(args.output_root)
-    if importlib.util.find_spec("faster_whisper") is None:
-        _die("faster_whisper is not installed — cook dub verify-takes transcribes "
-             "the takes with it. It comes with the whisperx install of the "
-             "shared environment (video-subtitle Step 0).", obj={"stage": "verify-takes"})
-    vt = _import_stage_module("dub", "verify_takes.py", "cook_stages_dub_verify_takes")
-    cues = sorted(set(args.cues)) if args.cues else None
-    try:
-        report = vt.check(root, args.threshold, args.model, args.device,
-                          args.compute_type, cues, log=_log)
-    except (FileNotFoundError, ValueError) as e:
-        _die(str(e), obj={"stage": "verify-takes"})
-    fit_mod = _import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit")
-    try:
-        fit = fit_mod.check(root, args.name, _ffprobe_duration(_raw(root, args.name, ".raw.mp4")), args.max_factor)
-    except ValueError as e:
-        _die(str(e), obj={"stage": "verify-takes"})
-    report = {"output_root": str(root), "name": args.name, "fit": fit, **report}
-    report["ok"] = report["ok"] and fit["ok"]
+    load = _import_stage_module
+    fit = _run_check(load("dub", "check_fit.py", "cook_stages_dub_check_fit").check,
+                     root, args.name, args.max_factor)
+    low = _run_check(load("dub", "verify_takes.py", "cook_stages_dub_verify_takes").check,
+                     root, args.name, threshold=args.threshold, model=args.model, device=args.device,
+                     compute_type=args.compute_type, cues=sorted(set(args.cues)) if args.cues else None, log=_log)
+    issues: list[str] = []
+    _fold_check("fit", fit, issues)
+    _fold_check("low", low, issues)
+    report = {"ok": fit["ok"] and low["ok"], "output_root": str(root), "name": args.name,
+              "fit": fit, "low": low, "issues": issues}
     _emit_json(report)
     sys.exit(0 if report["ok"] else 1)
 
@@ -2282,9 +2253,9 @@ def cmd_dub_synth(args: argparse.Namespace) -> None:
     seconds apart so N simultaneous loads don't thrash the disk. Worker exit
     codes aggregate: any non-zero fails the stage."""
     if getattr(args, "resynth", None):
-        cf = _import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit")
+        full_dub = _import_full_dub_module()
         wanted = sorted(set(args.resynth))
-        dropped = cf.drop_takes(_video_dir(args.output_root), wanted)
+        dropped = full_dub.drop_takes(full_dub.paths(args.output_root, args.name), wanted)
         _log(f"resynth: dropped the cached audio of cues {dropped}"
              + ("" if dropped == wanted else f"; no cached audio for {sorted(set(wanted) - set(dropped))}"))
     _run_dub_stage("synth", args.output_root, args.name,
@@ -2625,7 +2596,7 @@ def cmd_dub_merge(args: argparse.Namespace) -> None:
         bm = _import_stage_module("dub", "build_merge.py", "cook_stages_dub_build_merge")
         try:
             summary = bm.run(_video_dir(args.output_root), args.name, args.max_gap, args.band_max, log=_log)
-        except (OSError, ValueError, AssertionError) as e:
+        except (OSError, ValueError) as e:
             _die(f"plan failed: {e}", obj={"stage": "merge"})
         _emit_json({"ok": True, "stage": "merge", "output_root": str(_video_dir(args.output_root)),
                     "name": args.name, "plan": summary})
@@ -3271,14 +3242,16 @@ def build_parser() -> argparse.ArgumentParser:
     pvs = sub.add_parser("verify-shipment", help="check full release set present")
     pvs.add_argument("output_root")
     pvs.add_argument("name")
-    pvs.add_argument("--stage", choices=["raw", "transcript", "subtitle",
-                                          "cloud-srt", "cooked", "root", "dub"])
+    pvs.add_argument("--stage", choices=[*DEFAULT_STAGES, "dub"])
     pvs.add_argument("--content", action="store_true",
-                    help="also reconcile the subtitle text with its sources "
-                         "(cook verify-subs) and compare the picture area with the raw")
+                    help="also reconcile the subtitle text with its sources and compare "
+                         "the picture area of the burned video with the raw")
     pvs.add_argument("--sheets", nargs="?", const=True, default=None, metavar="DIR",
                     help="also cut the review contact sheets (default <output-root>/_review/) "
                          "and check every strip's layout")
+    pvs.add_argument("--text-only", action="store_true",
+                    help="run the subtitle text check alone: no file list, no burned "
+                         "video. For the text read that starts while an encode runs")
     pvs.set_defaults(func=cmd_verify_shipment)
 
     # make-zh / make-full-srt
@@ -3327,16 +3300,13 @@ def build_parser() -> argparse.ArgumentParser:
     pdv.add_argument("output_root")
     pdv.add_argument("name")
     pdv.add_argument("--placement", action="store_true",
-                    help="also measure where each sampled cue's first word starts in the "
-                         "dubbed video (faster-whisper); a late or silent cue fails")
-    pdv.add_argument("--every", type=int, default=9, metavar="N",
-                    help="with --placement: sample every Nth cue (default 9)")
+                    help="also measure, on the dub track, the time from each cue's start to its "
+                         "first speech; a cue that starts late or stays silent fails")
     pdv.add_argument("--cues", type=int, nargs="*", metavar="N",
-                    help="with --placement: also sample these cue numbers")
-    pdv.add_argument("--model", default="large-v3", help="with --placement: faster-whisper model")
+                    help="with --placement: measure only these cue numbers")
     pdv.set_defaults(func=cmd_dub_verify)
 
-    # scan-reference — reference-clip candidates (packaged script under --python)
+    # scan-reference: reference-clip candidates (packaged script under --python)
     psr = dub_sub.add_parser(
         "scan-reference",
         help="rank reference-clip windows on dubbed/vocals.wav and cut the top "
@@ -3354,7 +3324,7 @@ def build_parser() -> argparse.ArgumentParser:
     psr.add_argument("--python", help="interpreter for the script (the IndexTTS2 venv)")
     psr.set_defaults(func=cmd_dub_scan_reference)
 
-    # verify-takes — ASR round-trip of the synthesized takes
+    # verify-takes: ASR round-trip of the synthesized takes
     pvt = dub_sub.add_parser(
         "verify-takes",
         help="check the synthesized takes before assemble: each take against its "

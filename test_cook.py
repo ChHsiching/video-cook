@@ -169,7 +169,7 @@ class TestVerifyShipment:
         buf = io.StringIO()
         args = type("A", (), {
             "output_root": str(root), "name": "video",
-            "stage": stage,
+            "stage": stage, "content": False, "sheets": None, "text_only": False,
         })()
         with contextlib.redirect_stdout(buf):
             try:
@@ -1136,8 +1136,8 @@ class TestVerifyShipmentAuthorDirHint:
         import io
         import contextlib
         buf = io.StringIO()
-        args = type("A", (), {"output_root": str(root), "name": "video",
-                              "stage": None})()
+        args = type("A", (), {"output_root": str(root), "name": "video", "stage": None,
+                              "content": False, "sheets": None, "text_only": False})()
         with contextlib.redirect_stdout(buf):
             try:
                 cook.cmd_verify_shipment(args)
@@ -5548,9 +5548,9 @@ class TestShortenKeepsAShortOverrunSentence:
     _HEAD = "所以这就是……我反正已经不会再因为 AI 这个东西而睡不着觉了。"
     _WHOLE = _HEAD + "我不在乎了。该见的，我都已经见得够多了。"
 
-    def test_sentence_two_units_over_the_limit_is_not_cut(self):
+    def test_sentence_four_units_over_the_limit_is_not_cut(self):
         subs = cook._import_subtitles_module()
-        assert subs.wlen(self._HEAD) == 60   # two past the limit, inside the 64 band
+        assert subs.wlen(self._HEAD) == 60   # four past the limit, inside the 64 band
         assert subs.pack_zh(subs.split_zh(self._HEAD, 56), 56) == [self._HEAD]
 
     def test_whole_line_splits_at_its_sentence_ends(self, tmp_path):
@@ -5575,8 +5575,35 @@ def _srt(path: Path, blocks) -> None:
     path.write_text("\n\n".join(out) + "\n", encoding="utf-8")
 
 
-def _vs():
-    return cook._import_stage_module("subtitle", "verify_subs.py", "cook_stages_verify_subs")
+def _wav(path: Path, seconds: float) -> None:
+    import contextlib
+    import wave
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(wave.open(str(path), "wb")) as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * int(seconds * 16000))
+
+
+def _load(stage: str, script: str):
+    return cook._import_stage_module(stage, script, f"cook_test_{script[:-3]}")
+
+
+def _kinds(issues: list[str]) -> list[str]:
+    """The check each issue string opens with (`conservation`, `missing`, `cue 2`...)."""
+    return [i.split(":")[0] for i in issues]
+
+
+def _stub_module(script: str, **attrs):
+    """A loader that answers one stage script with a fake exposing `attrs`."""
+    real = cook._import_stage_module
+
+    def loader(stage, name, modname):
+        if name == script:
+            return type("Fake", (), {k: staticmethod(v) for k, v in attrs.items()})()
+        return real(stage, name, modname)
+    return loader
 
 
 def _clean_release(root: Path, zh_lines: list[str], en_lines: list[str], dub: bool = False) -> dict:
@@ -5611,7 +5638,7 @@ class TestVerifySubs:
     EN = ["I'm not sleepless because of AI anymore.", "I've seen enough."]
 
     def _check(self, root, **kw):
-        return _vs().check(root, "video", **kw)
+        return _load("subtitle", "verify_subs.py").check(root, "video", **kw)
 
     def test_clean_release_passes(self, tmp_path):
         root = tmp_path / "v"
@@ -5626,25 +5653,32 @@ class TestVerifySubs:
         _srt(root / "transcript" / "video.zh.merged.srt", rel["zh"][:1])
         _srt(root / "cloud-srt" / "zh.srt", rel["zh"][:1])
         r = self._check(root)
-        assert [i["check"] for i in r["issues"]] == ["conservation"]
-        assert "见得够多了" in r["issues"][0]["detail"]
+        assert _kinds(r["issues"]) == ["conservation"] and "见得够多了" in r["issues"][0]
 
     def test_merged_cue_missing_from_the_bilingual_stream_fails_order(self, tmp_path):
         root = tmp_path / "v"
         rel = _clean_release(root, self.ZH, self.EN)
         _srt(root / "subtitle" / "video.bilingual.srt", rel["bi"][:1])
-        r = self._check(root)
-        assert {i["check"] for i in r["issues"]} == {"order"}
+        assert set(_kinds(self._check(root)["issues"])) == {"order"}
 
-    def test_four_digit_millisecond_timestamp_is_named(self, tmp_path):
+    def test_four_digit_millisecond_timestamp_stops_the_check_and_names_the_cue(self, tmp_path):
         root = tmp_path / "v"
         _clean_release(root, self.ZH, self.EN)
         p = root / "transcript" / "video.zh.merged.srt"
-        p.write_text(p.read_text(encoding="utf-8").replace("00:00:02,000", "00:00:02,1000", 1),
+        p.write_text(p.read_text(encoding="utf-8").replace("00:00:02,000 --> 00:00:04,000",
+                                                         "00:00:02,1000 --> 00:00:04,000", 1),
                      encoding="utf-8")
-        r = self._check(root)
-        ts = [i for i in r["issues"] if i["check"] == "timestamp"]
-        assert len(ts) == 1 and "1000" in ts[0]["detail"] and r["ok"] is False
+        with pytest.raises(ValueError, match="four-digit millisecond field") as e:
+            self._check(root)
+        assert "video.zh.merged.srt: cue 2 " in str(e.value)
+
+    def test_an_absent_file_is_one_issue_per_file(self, tmp_path):
+        root = tmp_path / "v"
+        r = self._check(root, dub=True)
+        assert r["ok"] is False and _kinds(r["issues"]) == ["missing"] * 7
+        assert any(i.endswith("dubbing.srt") for i in r["issues"])
+        _clean_release(root, self.ZH, self.EN, dub=True)
+        assert self._check(root, dub=True)["ok"] is True
 
     def _split_release(self, root, src_zh, pieces, src_en, en_pieces):
         zh_m = [(i * 2.0, i * 2.0 + 2.0, [p]) for i, p in enumerate(pieces)]
@@ -5659,15 +5693,16 @@ class TestVerifySubs:
         _srt(root / "cloud-srt" / "zh.srt", zh_m)
         _srt(root / "cloud-srt" / "en.srt", en_m)
 
+    _HEAD = "所以这就是……我反正已经不会再因为 AI 这个东西而睡不着觉了"
+    _ORPHAN = ([_HEAD + "了。", "我不在乎了。"], [_HEAD, "了。", "我不在乎了。"])
+
     def test_final_particle_cut_onto_the_next_cue_fails(self, tmp_path):
         root = tmp_path / "v"
-        head = "所以这就是……我反正已经不会再因为 AI 这个东西而睡不着觉了"
-        self._split_release(root, [head + "了。", "我不在乎了。"], [head, "了。", "我不在乎了。"],
+        self._split_release(root, *self._ORPHAN,
                             ["So that's the... I'm not sleepless.", "I don't care."],
                             ["So that's the... I'm not sleepless.", "I don't care."])
         r = self._check(root)
-        assert [i["check"] for i in r["issues"]] == ["split_word"]
-        assert "leaves an orphan" in r["issues"][0]["detail"]
+        assert _kinds(r["issues"]) == ["split_word"] and "leaves an orphan" in r["issues"][0]
 
     def test_cue_ending_on_a_connective_with_no_object_fails(self, tmp_path):
         root = tmp_path / "v"
@@ -5675,17 +5710,9 @@ class TestVerifySubs:
                             ["因为这里面太多靠", "对系统里流什么数据。"],
                             ["because it relies on the data."], ["because it relies on the data."])
         r = self._check(root)
-        assert [i["check"] for i in r["issues"]] == ["split_word"]
-        assert "with no object" in r["issues"][0]["detail"]
+        assert _kinds(r["issues"]) == ["split_word"] and "with no object" in r["issues"][0]
 
-    def test_other_mid_line_cuts_are_listed_not_failed(self, tmp_path):
-        root = tmp_path / "v"
-        self._split_release(root, ["不过我靠提升服务质量。"], ["不过我", "靠提升服务质量。"],
-                            ["but I rely on quality."], ["but I rely on quality."])
-        r = self._check(root)
-        assert r["ok"] is True and r["midline_cuts"] == [1]
-
-    def test_dangling_connective_across_a_real_pause_is_only_listed(self, tmp_path):
+    def test_a_dangling_connective_across_a_real_pause_is_only_listed(self, tmp_path):
         root = tmp_path / "v"
         self._split_release(root, ["因为这里面太多靠对系统里流什么数据。"],
                             ["因为这里面太多靠", "对系统里流什么数据。"],
@@ -5695,6 +5722,24 @@ class TestVerifySubs:
             p.write_text(p.read_text(encoding="utf-8").replace(
                 "00:00:02,000 --> 00:00:04,000", "00:00:07,000 --> 00:00:09,000"), encoding="utf-8")
         r = self._check(root)
+        assert r["ok"] is True and r["issues"] == [] and r["midline_cuts"] == [1]
+
+    def test_a_cut_after_a_sentence_final_word_is_only_listed(self, tmp_path):
+        """对 ending a clause is a predicate ("说得对"), not a preposition
+        waiting for its object; the check must not fail on it."""
+        root = tmp_path / "v"
+        self._split_release(root, ["他说这一切都很对但是我不同意。"],
+                            ["他说这一切都很对", "但是我不同意。"],
+                            ["he says it is all right but I disagree."],
+                            ["he says it is all right but I disagree."])
+        r = self._check(root)
+        assert r["ok"] is True and r["issues"] == [] and r["midline_cuts"] == [1]
+
+    def test_other_mid_line_cuts_are_listed_not_failed(self, tmp_path):
+        root = tmp_path / "v"
+        self._split_release(root, ["不过我靠提升服务质量。"], ["不过我", "靠提升服务质量。"],
+                            ["but I rely on quality."], ["but I rely on quality."])
+        r = self._check(root)
         assert r["ok"] is True and r["midline_cuts"] == [1]
 
     def test_true_duplicate_cue_fails(self, tmp_path):
@@ -5702,166 +5747,308 @@ class TestVerifySubs:
         rel = _clean_release(root, self.ZH, self.EN)
         s, e, lines = rel["bi"][-1]
         _srt(root / "subtitle" / "video.bilingual.srt", rel["bi"] + [(e, e + 2.0, lines)])
-        r = self._check(root)
-        assert {i["check"] for i in r["issues"]} == {"duplicate"}
+        assert set(_kinds(self._check(root)["issues"])) == {"duplicate"}
 
     def test_wide_line_fails(self, tmp_path):
         root = tmp_path / "v"
         _clean_release(root, ["我" * 33], ["wide."])
-        r = self._check(root)
-        assert {i["check"] for i in r["issues"]} == {"width"}
+        assert set(_kinds(self._check(root)["issues"])) == {"width"}
 
     def test_cloud_copy_drift_fails(self, tmp_path):
         root = tmp_path / "v"
         rel = _clean_release(root, self.ZH, self.EN)
         _srt(root / "cloud-srt" / "zh.srt", rel["zh"][:1] + [(4.0, 6.0, ["改过的。"])])
-        r = self._check(root)
-        assert {i["check"] for i in r["issues"]} == {"cloud_copy"}
+        assert set(_kinds(self._check(root)["issues"])) == {"cloud_copy"}
 
-    def test_dub_mode_reads_the_dub_files(self, tmp_path):
-        root = tmp_path / "v"
-        r = self._check(root, dub=True)
-        assert r["ok"] is False and len(r["missing"]) == 7
-        assert any(m.endswith("dubbing.srt") for m in r["missing"])
-        _clean_release(root, self.ZH, self.EN, dub=True)
-        assert self._check(root, dub=True)["ok"] is True
 
-    def test_cli_emits_json_and_exit_code(self, tmp_path):
+class TestVerifyShipmentContentOptions:
+    """The three content options at the moments a run reaches them: after
+    `cook subtitles` (nothing burned), right after the burn (no upload.md,
+    cover or README yet), and with the dub encode still running."""
+    ZH = ["我反正已经不会再因为 AI 这个东西而睡不着觉了。", "该见的，我都已经见得够多了。"]
+    EN = ["I'm not sleepless because of AI anymore.", "I've seen enough."]
+
+    def _subtitles_only(self, tmp_path, dub: bool = False) -> Path:
         root = tmp_path / "v"
-        _clean_release(root, self.ZH, self.EN)
+        _clean_release(root, self.ZH, self.EN, dub)
+        return root
+
+    def _no_frame_checks(self, burn_ok=True, sheets_ok=True):
         real = cook._import_stage_module
 
         def loader(stage, script, modname):
             if script == "verify_burn.py":
-                return type("B", (), {"check": staticmethod(lambda r, n, dub=False, samples=14: {"ok": True, "issues": []})})()
+                return type("B", (), {"check": staticmethod(lambda r, n, dub=False: {
+                    "ok": burn_ok, "issues": [] if burn_ok else ["x"]})})()
+            if script == "review_sheets.py":
+                return type("R", (), {"make": staticmethod(lambda r, n, dub=False, out=None: {
+                    "ok": sheets_ok, "sheets": 3, "issues": [] if sheets_ok else ["cue 9: x"]})})()
             return real(stage, script, modname)
+        return loader
 
-        mp = pytest.MonkeyPatch()
-        try:
-            mp.setattr(cook, "_import_stage_module", loader)
-            report, _code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content"])
-            assert report["content"]["subs"]["ok"] is True
-            assert not any(i.startswith("subs:") for i in report["issues"])
-            _srt(root / "subtitle" / "video.bilingual.srt", [])
-            report, code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content"])
-            assert code == 1 and report["content"]["subs"]["ok"] is False
-            assert any(i.startswith("subs: ") for i in report["issues"])
-            report, _code = _run_cook_cmd(["verify-shipment", str(root), "video", "--stage", "dub", "--content"])
-            assert report["content"]["subs"]["mode"] == "dub"
-        finally:
-            mp.undo()
+    def test_text_only_passes_before_the_burn(self, tmp_path):
+        for dub in (False, True):
+            root = self._subtitles_only(tmp_path / str(dub), dub)
+            argv = ["verify-shipment", str(root), "video", "--text-only"] + (["--stage", "dub"] if dub else [])
+            report, code = _run_cook_cmd(argv)
+            assert code == 0 and report["ok"] is True, report
+            assert list(report["content"]) == ["subs"] and report["content"]["subs"]["ok"] is True
+            assert report["present"] == [] and report["missing"] == [] and report["issues"] == []
+
+    def test_content_needs_the_burned_video(self, tmp_path):
+        root = self._subtitles_only(tmp_path)
+        report, code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content"])
+        assert code == 1 and "burn" in report["content"]
+        assert [i for i in report["issues"] if i.startswith("burn: missing: ")]
+
+    def test_subtitle_stage_passes_right_after_the_burn(self, tmp_path, monkeypatch):
+        root = self._subtitles_only(tmp_path)
+        for rel in ("cooked/video.cooked.bar.mp4",):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(b"x")
+        monkeypatch.setattr(cook, "_import_stage_module", self._no_frame_checks())
+        report, code = _run_cook_cmd(["verify-shipment", str(root), "video", "--stage", "subtitle",
+                                      "--content", "--sheets"])
+        assert code == 0 and report["ok"] is True, report
+        assert set(report["content"]) == {"subs", "burn", "sheets"}
+        report, code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content"])
+        assert code == 1
+        assert {"README.md", "cooked\\cover.jpg", "cooked\\video.upload.md"} <= set(report["missing"])
+
+    def test_each_blocks_findings_join_the_issue_list_under_its_name(self, tmp_path, monkeypatch):
+        root = self._subtitles_only(tmp_path)
+        monkeypatch.setattr(cook, "_import_stage_module", self._no_frame_checks(burn_ok=False, sheets_ok=False))
+        report, code = _run_cook_cmd(["verify-shipment", str(root), "video", "--stage", "subtitle",
+                                      "--content", "--sheets"])
+        assert code == 1 and report["issues"] == ["burn: x", "sheets: cue 9: x"]
+        assert report["content"]["burn"]["ok"] is False and report["content"]["sheets"]["ok"] is False
+
+    def test_a_stopped_check_becomes_its_issue(self, tmp_path):
+        root = self._subtitles_only(tmp_path)
+        p = root / "transcript" / "video.zh.merged.srt"
+        p.write_text(p.read_text(encoding="utf-8").replace("00:00:02,000", "00:00:02,1000", 1),
+                     encoding="utf-8")
+        report, code = _run_cook_cmd(["verify-shipment", str(root), "video", "--text-only"])
+        assert code == 1 and report["content"]["subs"]["ok"] is False
+        [issue] = report["content"]["subs"]["issues"]
+        assert "four-digit millisecond field" in issue and report["issues"] == [f"subs: {issue}"]
+
+    def test_parser_wires_the_options(self):
+        args = cook.build_parser().parse_args(["verify-shipment", "r", "n", "--stage", "dub", "--text-only"])
+        assert (args.stage, args.text_only, args.content, args.sheets) == ("dub", True, False, None)
+        args = cook.build_parser().parse_args(["verify-shipment", "r", "n", "--content", "--sheets"])
+        assert (args.stage, args.text_only, args.content, args.sheets) == (None, False, True, True)
 
 
-def _wav(path: Path, seconds: float) -> None:
-    import contextlib
-    import wave
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.closing(wave.open(str(path), "wb")) as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(16000)
-        w.writeframes(b"\x00\x00" * int(seconds * 16000))
+def _dub_root(tmp_path, takes: dict[int, float], n_cues: int = 3, words=("one", "two", "three")) -> Path:
+    """A dub run with en.full.srt cues ten seconds apart and the given takes."""
+    root = tmp_path / "v"
+    _make_srt(root / "transcript" / "video.en.full.srt", [
+        (i + 1, f"00:00:{i * 10:02d},000 --> 00:00:{i * 10 + 9:02d},000", w) for i, w in enumerate(words[:n_cues])])
+    _make_translations(root / "transcript" / "translations_dub.txt", list("一二三四五六七八九十")[:n_cues])
+    (root / "raw").mkdir(parents=True)
+    (root / "raw" / "video.raw.mp4").write_bytes(b"x")
+    for cue, seconds in takes.items():
+        _wav(root / "dubbed" / "_full" / "_segments" / f"sent_{cue:04d}.wav", seconds)
+    return root
 
 
-def _cf():
-    return cook._import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit")
+def _fake_transcriber(cuts: dict):
+    """transcribe(wav) from a {cue: (first word at, heard)} table keyed by the
+    number in the wav's name; a None first word means nothing was heard."""
+    def transcribe(wav):
+        at, heard = cuts[int(re.search(r"(\d+)", Path(wav).stem)[1])]
+        return [] if at is None else [(at, at + 0.3, heard)]
+    return transcribe
 
 
 class TestCheckFit:
-    def _root(self, tmp_path, durations: dict[int, float]):
-        root = tmp_path / "v"
-        _make_srt(root / "transcript" / "video.en.full.srt", [
-            (1, "00:00:00,000 --> 00:00:09,000", "one"),
-            (2, "00:00:10,000 --> 00:00:19,000", "two"),
-            (3, "00:00:20,000 --> 00:00:29,000", "three")])
-        for i, d in durations.items():
-            _wav(root / "dubbed" / "_full" / "_segments" / f"sent_{i:04d}.wav", d)
-        return root
-
-    def test_windows_run_to_the_next_cue_start(self):
-        assert _cf().windows([0.0, 10.0, 20.0], 30.0) == [10.0, 10.0, 10.0]
-        assert _cf().windows([0.0, 10.0], 12.5) == [10.0, 2.5]
+    def _check(self, root, total=30.0, **kw):
+        cf = _load("dub", "check_fit.py")
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(cf, "raw_seconds", lambda root, name: total)
+            return cf.check(root, "video", **kw)
 
     def test_take_over_the_ceiling_is_named(self, tmp_path):
-        r = _cf().check(self._root(tmp_path, {1: 9.5, 2: 11.3, 3: 4.0}), "video", 30.0)
-        assert [c["cue"] for c in r["compressed"]] == [2]
-        assert r["over"] == [{"cue": 2, "start": 10.0, "audio": 11.3, "window": 10.0, "factor": 1.13}]
+        r = self._check(_dub_root(tmp_path, {1: 9.5, 2: 11.3, 3: 4.0}))
+        assert r["compressed"] == [{"cue": 2, "start": 10.0, "audio": 11.3, "window": 10.0, "factor": 1.13}]
         assert r["ok"] is False
+        assert r["issues"] == ["cue 2: take 11.30s in a 10.00s window (x1.13, over 1.12)"]
 
     def test_mild_compression_passes_under_the_ceiling(self, tmp_path):
-        r = _cf().check(self._root(tmp_path, {1: 9.5, 2: 10.5, 3: 4.0}), "video", 30.0)
-        assert r["ok"] is True and [c["cue"] for c in r["compressed"]] == [2]
+        r = self._check(_dub_root(tmp_path, {1: 9.5, 2: 10.5, 3: 4.0}), max_factor=1.2)
+        assert r["ok"] is True and r["issues"] == [] and [c["cue"] for c in r["compressed"]] == [2]
 
-    def test_missing_take_is_reported(self, tmp_path):
-        r = _cf().check(self._root(tmp_path, {1: 9.5}), "video", 30.0)
-        assert r["missing"] == [2, 3] and r["ok"] is False
+    def test_the_last_cue_runs_to_the_end_of_the_video(self, tmp_path):
+        r = self._check(_dub_root(tmp_path, {3: 11.0}), total=25.0)
+        assert r["compressed"] == [{"cue": 3, "start": 20.0, "audio": 11.0, "window": 5.0, "factor": 2.2}]
 
-    def test_cli_emits_json_and_exit_code(self, tmp_path):
-        root = self._root(tmp_path, {1: 9.5, 2: 11.3, 3: 4.0})
-        (root / "raw").mkdir()
-        (root / "raw" / "video.raw.mp4").write_bytes(b"x")
-        real = cook._import_stage_module
+    def test_cues_without_a_usable_take_are_named(self, tmp_path):
+        root = _dub_root(tmp_path, {2: 4.0})
+        _wav(root / "dubbed" / "_full" / "_segments" / "sent_0003.wav", 0.02)   # header only: under TRUNCATED_BYTES
+        r = self._check(root)
+        assert r["ok"] is False and _kinds(r["issues"]) == ["cue 1", "cue 3"]
+        assert "sent_0003.wav" in r["issues"][1]
 
-        def loader(stage, script, modname):
-            if script == "verify_takes.py":
-                return type("T", (), {"check": staticmethod(lambda r, *a, **k: {"ok": True, "low": [], "missing": [], "checked": 3})})()
-            return real(stage, script, modname)
-
-        mp = pytest.MonkeyPatch()
-        try:
-            mp.setattr(cook, "_import_stage_module", loader)
-            mp.setattr(cook, "_ffprobe_duration", lambda p: 30.0)
-            report, code = _run_cook_cmd(["dub", "verify-takes", str(root), "video"])
-            assert code == 1 and report["fit"]["over"][0]["cue"] == 2
-            report, code = _run_cook_cmd(["dub", "verify-takes", str(root), "video", "--max-factor", "1.2"])
-            assert code == 0 and report["ok"] is True and report["fit"]["compressed"][0]["cue"] == 2
-        finally:
-            mp.undo()
-
-
-def _vt():
-    return cook._import_stage_module("dub", "verify_takes.py", "cook_stages_dub_verify_takes")
+    def test_the_ceiling_is_the_length_gates(self):
+        cf = _load("dub", "check_fit.py")
+        assert cf.DEFAULT_MAX_FACTOR == _load("dub", "length_gate.py").COVERAGE_MAX == 1.12
 
 
 class TestVerifyTakes:
+    LINES = ["这一点毫无疑问我想就这些了", "该见的我都已经见得够多了"]
+
+    def _root(self, tmp_path, takes=(1, 2)) -> Path:
+        return _dub_root(tmp_path, {i: 0.5 for i in takes}, n_cues=2, words=("one", "two"))
+
+    def _script(self, root):
+        _make_translations(root / "transcript" / "translations_dub.txt", self.LINES)
+
     def test_similarity_ignores_punctuation_and_case(self):
-        assert _vt().similarity("我反正，已经睡不着觉了。", "我反正已经睡不着觉了") == 1.0
+        assert _load("dub", "verify_takes.py").similarity("我反正，已经睡不着觉了。", "我反正已经睡不着觉了") == 1.0
 
     def test_take_that_repeats_its_first_half_scores_low(self):
-        assert _vt().similarity("这一点毫无疑问我想就这些了",
-                                "这一点毫无疑问这一点毫无疑问我想就这些了") < 0.85
+        assert _load("dub", "verify_takes.py").similarity(
+            "这一点毫无疑问我想就这些了", "这一点毫无疑问这一点毫无疑问我想就这些了") < 0.85
 
-    def test_check_names_the_low_take(self, tmp_path, monkeypatch):
+    def test_take_whose_transcription_drifted_is_named(self, tmp_path):
+        root = self._root(tmp_path)
+        self._script(root)
+        heard = {1: (0.05, "这一点毫无疑问这一点毫无疑问我想就这些了"), 2: (0.05, "该见的我都已经见得够多了")}
+        r = _load("dub", "verify_takes.py").check(root, "video", transcriber=_fake_transcriber(heard),
+                                                  log=lambda m: None)
+        assert r["ok"] is False and r["checked"] == 2
+        assert [x["cue"] for x in r["low"]] == [1] and r["low"][0]["heard"].endswith("我想就这些了")
+        assert _kinds(r["issues"]) == ["cue 1"] and "similarity 0.788" in r["issues"][0]
+
+    def test_cues_without_a_usable_take_are_named(self, tmp_path):
+        root = self._root(tmp_path, takes=(1,))
+        self._script(root)
+        r = _load("dub", "verify_takes.py").check(
+            root, "video", transcriber=_fake_transcriber({1: (0.05, self.LINES[0])}), log=lambda m: None)
+        assert r["ok"] is False and r["checked"] == 1
+        assert _kinds(r["issues"]) == ["cue 2"] and "no usable take" in r["issues"][0]
+
+    def test_only_the_named_cues_are_transcribed(self, tmp_path):
+        root = self._root(tmp_path)
+        self._script(root)
+        heard = {2: (0.05, "该见的我都已经见得够多了")}
+        r = _load("dub", "verify_takes.py").check(root, "video", cues=[2], transcriber=_fake_transcriber(heard),
+                                                  log=lambda m: None)
+        assert r["ok"] is True and r["checked"] == 1
+
+    def test_missing_inputs_are_issues_with_json_not_a_traceback(self, tmp_path):
         root = tmp_path / "v"
-        _make_translations(root / "transcript" / "translations_dub.txt",
-                           ["这一点毫无疑问我想就这些了", "该见的我都已经见得够多了"])
-        for i in (1, 2):
-            _wav(root / "dubbed" / "_full" / "_segments" / f"sent_{i:04d}.wav", 0.5)
-        heard = {1: "这一点毫无疑问这一点毫无疑问我想就这些了", 2: "该见的我都已经见得够多了"}
+        root.mkdir()
+        report, code = _run_cook_cmd(["dub", "verify-takes", str(root), "video"])
+        assert code == 1 and report["ok"] is False
+        assert len(report["fit"]["issues"]) == 1 and len(report["low"]["issues"]) == 1
+        assert all(i.startswith(("fit: ", "low: ")) for i in report["issues"])
 
-        class _FakeModel:
-            def __init__(self, *a, **k):
-                pass
-
-            def transcribe(self, path, **k):
-                i = int(Path(path).stem.split("_")[1])
-                return [type("S", (), {"text": heard[i]})()], None
-
-        monkeypatch.setitem(sys.modules, "faster_whisper",
-                            type("M", (), {"WhisperModel": _FakeModel})())
-        r = _vt().check(root, threshold=0.85, log=lambda m: None)
-        assert r["ok"] is False and [x["cue"] for x in r["low"]] == [1] and r["checked"] == 2
-
-    def test_pairing_refuses_a_count_mismatch(self, tmp_path):
-        root = tmp_path / "v"
-        _make_translations(root / "transcript" / "translations_dub.txt", ["一", "二"])
-        _wav(root / "dubbed" / "_full" / "_segments" / "sent_0001.wav", 0.5)
-        with pytest.raises(ValueError, match="pair 1:1"):
-            _vt().pair_takes(root)
+    def test_an_unreadable_raw_duration_is_an_issue_not_a_zero(self, tmp_path, monkeypatch):
+        """0.0 used to flow in as the video length and every window came out negative."""
+        root = _dub_root(tmp_path, {1: 9.5, 2: 11.3, 3: 4.0})
+        monkeypatch.setattr(cook, "_import_stage_module", _stub_module(
+            "verify_takes.py", check=lambda *a, **k: {"ok": True, "issues": []}))
+        report, code = _run_cook_cmd(["dub", "verify-takes", str(root), "video"])
+        assert code == 1
+        [issue] = report["fit"]["issues"]
+        assert issue.startswith(("could not read the duration", "ffprobe is not on PATH"))
 
 
-def _bm():
-    return cook._import_stage_module("dub", "build_merge.py", "cook_stages_dub_build_merge")
+def _tone(seconds: float, rate: int, level: float = 0.3):
+    np = _np()
+    t = np.arange(int(seconds * rate)) / rate
+    return (level * np.sin(2 * np.pi * 440 * t) * 32767).astype(np.int16)
+
+
+def _dub_track(path: Path, rate: int, spans, total_s: float) -> None:
+    """A 16-bit mono dub track: silence, with a tone over each (start, seconds) span."""
+    np = _np()
+    track = np.zeros(int(total_s * rate), np.int16)
+    for start, seconds in spans:
+        track[int(start * rate):int(start * rate) + int(seconds * rate)] = _tone(seconds, rate)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with __import__("contextlib").closing(__import__("wave").open(str(path), "wb")) as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(track.tobytes())
+
+
+class TestVerifyPlacement:
+    """The onset of speech in each cue's slice of the dub track, not an ASR
+    model's first-word time: that reads 0.0 to 0.4 s for speech that starts
+    0.6 s late, so it cannot tell a late cue from an on-time one."""
+    RATE = 22050
+    # cues at 0, 10 and 20 s, ten seconds apart; 30 s of track
+    SPANS = [(0.08, 9.0), (10.6, 9.0)]          # cue 1 on time, cue 2 late, cue 3 silent
+
+    def _root(self, tmp_path, spans=None) -> Path:
+        root = _dub_root(tmp_path, {}, words=("one", "two", "three"))
+        (root / "cooked").mkdir()
+        (root / "cooked" / "video.dubbed.mp4").write_bytes(b"x")
+        _dub_track(root / "dubbed" / "_full" / "dub.wav", self.RATE, self.SPANS if spans is None else spans, 30.0)
+        return root
+
+    def _check(self, root, **kw):
+        vp = _load("dub", "verify_placement.py")
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(vp.check_fit, "raw_seconds", lambda root, name: 30.0)
+            return vp.check(root, "video", log=lambda m: None, **kw)
+
+    def test_speech_onset_is_measured_from_the_cue_start(self, tmp_path):
+        r = self._check(self._root(tmp_path))
+        assert r["ok"] is False and r["checked"] == 3
+        assert r["onsets"] == [{"cue": 1, "onset": 0.08}, {"cue": 2, "onset": 0.6}, {"cue": 3, "onset": None}]
+        assert r["issues"] == ["cue 2: speech starts 0.60s after the cue start at 10.00s (limit 0.35s)",
+                               "cue 3: no speech in its 10.00s window from 20.00s"]
+
+    def test_speech_that_follows_the_assembler_margin_passes(self, tmp_path):
+        r = self._check(self._root(tmp_path, [(0.08, 9.0), (10.08, 9.0), (20.12, 9.0)]))
+        assert r["ok"] is True and r["issues"] == []
+        assert [o["onset"] for o in r["onsets"]] == [0.08, 0.08, 0.12]
+
+    def test_speech_at_the_edge_of_the_silence_threshold_counts(self, tmp_path):
+        """The assembler trims below -45 dBFS as silence, so a frame at -40 dBFS is speech."""
+        vp = _load("dub", "verify_placement.py")
+        np = _np()
+        quiet = (0.01 * np.sin(2 * np.pi * 440 * np.arange(int(2.0 * self.RATE)) / self.RATE)).reshape(-1)
+        assert vp.speech_onset(quiet, self.RATE) == 0.0          # -40 dBFS tone
+        assert vp.speech_onset(np.zeros(int(2.0 * self.RATE)), self.RATE) is None
+
+    def test_only_the_named_cues_are_measured(self, tmp_path):
+        r = self._check(self._root(tmp_path), cues=[1])
+        assert r["ok"] is True and r["checked"] == 1 and r["onsets"] == [{"cue": 1, "onset": 0.08}]
+
+    def test_a_cue_number_past_the_script_is_refused(self, tmp_path):
+        with pytest.raises(ValueError, match="outside the 3 cues"):
+            self._check(self._root(tmp_path), cues=[9])
+
+    def test_a_missing_dub_track_is_refused(self, tmp_path):
+        with pytest.raises(FileNotFoundError, match="dub track not found"):
+            self._check(tmp_path / "nowhere")
+
+    def test_cli_keeps_the_file_report_when_the_placement_check_cannot_run(self, tmp_path):
+        """A failed placement check used to die and drop the files it had found."""
+        root = self._root(tmp_path)
+        (root / "dubbed" / "_full" / "dub.wav").unlink()
+        report, code = _run_cook_cmd(["dub", "verify", str(root), "video", "--placement"])
+        assert code == 1 and "dubbed_mp4" in report["present"]
+        assert report["placement"]["ok"] is False and len(report["placement"]["issues"]) == 1
+        assert report["issues"][-1] == f"placement: {report['placement']['issues'][0]}"
+
+
+class TestCheckDefaultsMatchTheirModules:
+    """The parser states each default once, as a literal; the modules own the
+    values. This pins the two together."""
+
+    def test_verify_takes_and_placement(self):
+        verify_takes = cook.build_parser().parse_args(["dub", "verify-takes", "r", "n"])
+        assert verify_takes.max_factor == _load("dub", "check_fit.py").DEFAULT_MAX_FACTOR
+        vt = _load("dub", "verify_takes.py")
+        assert (verify_takes.threshold, verify_takes.model, verify_takes.device,
+                verify_takes.compute_type) == (vt.DEFAULT_THRESHOLD, vt.DEFAULT_MODEL, "cpu", "int8")
 
 
 class TestPlanMergeSpeakers:
@@ -5877,7 +6064,7 @@ class TestPlanMergeSpeakers:
         return root
 
     def _run(self, root):
-        return _bm().run(root, "video", log=lambda m: None)
+        return _load("dub", "build_merge.py").run(root, "video", log=lambda m: None)
 
     def _en_cues(self, root):
         return [b.split("\n")[2] for b in
@@ -5904,9 +6091,17 @@ class TestPlanMergeSpeakers:
     def test_misaligned_speaker_map_is_ignored_with_a_note(self, tmp_path):
         root = self._root(tmp_path, ["A", "B"])
         notes = []
-        _bm().run(root, "video", log=notes.append)
-        assert self._en_cues(root) == ["Yeah. Right. Okay."]
-        assert any("ignored" in n for n in notes)
+        _load("dub", "build_merge.py").run(root, "video", log=notes.append)
+        assert self._en_cues(root) == ["Yeah. Right. Okay."] and any("ignored" in n for n in notes)
+
+    def test_count_mismatch_is_refused_before_anything_is_written(self, tmp_path):
+        root = self._root(tmp_path)
+        _make_translations(root / "transcript" / "translations_dub.txt", ["对。", "是啊。", "好吧。", "多出来。"])
+        report, code = _run_cook_cmd(["dub", "merge", str(root), "video", "--plan"])
+        assert code == 1 and "3 cues but translations_dub.txt has 4 lines" in report["error"]
+        assert self._en_cues(root) == ["Yeah.", "Right.", "Okay."]
+        assert not (root / "transcript" / "video.en.full.srt.v1").exists()
+
     def test_cli_plan_flag(self, tmp_path):
         root = self._root(tmp_path, ["A", "B", "A"])
         report, code = _run_cook_cmd(["dub", "merge", str(root), "video", "--plan"])
@@ -6040,237 +6235,162 @@ def _video_root(tmp_path: Path, cooked: str = "video.cooked.bar.mp4", raw_h: int
     return root
 
 
+_PROBE = {"width": "1920", "height": "1080", "nb_frames": "300", "r_frame_rate": "30/1", "duration": "10.000"}
+
+
 class TestVerifyBurn:
-    def _mod(self):
-        return cook._import_stage_module("subtitle", "verify_burn.py", "cook_stages_verify_burn_t")
+    BAR = {"height": "1300"}
 
-    def test_sample_times_spread_over_the_video(self):
-        assert self._mod().sample_times(100.0, 4) == [12.5, 37.5, 62.5, 87.5]
+    def _check(self, root, frame, cooked_probe=None, **kw):
+        """Run the check with ffprobe and frame decoding faked: `frame(path, t,
+        w, h)` returns the gray array of that video's frame at t."""
+        vb = _load("subtitle", "verify_burn.py")
+        raw = root / "raw" / "video.raw.mp4"
+        probes = {raw: dict(_PROBE), vb.burned_video(root, "video"): {**_PROBE, **(cooked_probe or {})}}
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(vb, "_probe", lambda p: probes[p])
+            mp.setattr(vb, "frame_gray", frame)
+            return vb.check(root, "video", **kw)
 
-    def test_identical_pictures_pass_and_an_ink_block_fails(self):
+    def test_identical_pictures_pass_at_instants_spread_over_the_video(self, tmp_path):
         np = _np()
-        vb = self._mod()
-        raw = np.zeros((100, 100), np.uint8)
-        assert vb.compare_picture(raw, raw, 100)["ok"] is True
-        cooked = raw.copy()
-        cooked[10:40, 10:40] = 255          # a subtitle block rendered into the picture
-        r = vb.compare_picture(raw, cooked, 100)
-        assert r["ok"] is False and r["strong"] == 900
+        r = self._check(_video_root(tmp_path), lambda p, t, w, h: np.zeros((h, w), np.uint8), self.BAR)
+        assert r["ok"] is True and r["issues"] == []
+        assert r["mode"] == "bottom-bar" and r["picture_compared"] is True and r["bar_px"] == 220
+        assert [f["t"] for f in r["frames"]] == [0.357, 1.071, 1.786, 2.5, 3.214, 3.929, 4.643,
+                                                5.357, 6.071, 6.786, 7.5, 8.214, 8.929, 9.643]
 
-    def test_bottom_bar_pass_and_duration_drift_fails(self, tmp_path, monkeypatch):
+    def test_a_subtitle_block_in_the_picture_area_fails_every_instant(self, tmp_path):
         np = _np()
-        vb = self._mod()
-        root = _video_root(tmp_path)
-        probes = {root / "raw" / "video.raw.mp4": {"width": "1920", "height": "1080", "nb_frames": "300",
-                                                   "r_frame_rate": "30/1", "duration": "10.000"},
-                  root / "cooked" / "video.cooked.bar.mp4": {"width": "1920", "height": "1300", "nb_frames": "300",
-                                                            "r_frame_rate": "30/1", "duration": "10.000"}}
-        monkeypatch.setattr(vb, "_probe", lambda p: probes[p])
-        monkeypatch.setattr(vb, "frame_gray", lambda p, t, w, h: np.zeros((h, w), np.uint8))
-        r = vb.check(root, "video")
-        assert r["ok"] is True and r["bar_px"] == 220 and r["picture_compared"] is True and len(r["frames"]) == 14
-        probes[root / "cooked" / "video.cooked.bar.mp4"]["duration"] = "10.900"
-        r = vb.check(root, "video")
-        assert r["ok"] is False and any("duration" in i for i in r["issues"])
 
-    def test_overlay_mode_skips_the_picture_comparison(self, tmp_path, monkeypatch):
+        def frame(path, t, w, h):
+            a = np.zeros((h, w), np.uint8)
+            if path.name.startswith("video.cooked"):
+                a[10:60, 200:700] = 255
+            return a
+        r = self._check(_video_root(tmp_path), frame, self.BAR)
+        assert r["ok"] is False and len(r["issues"]) == 14
+        assert all(i.startswith("picture differs from raw at") and "25000 pixels over 24" in i for i in r["issues"])
+
+    def test_duration_drift_and_wrong_geometry_are_issues(self, tmp_path):
         np = _np()
-        vb = self._mod()
-        root = _video_root(tmp_path, cooked="video.cooked.mp4")
-        probe = {"width": "1920", "height": "1080", "nb_frames": "300", "r_frame_rate": "30/1", "duration": "10.000"}
-        monkeypatch.setattr(vb, "_probe", lambda p: probe)
+        flat = lambda p, t, w, h: np.zeros((h, w), np.uint8)
+        r = self._check(_video_root(tmp_path), flat, {**self.BAR, "duration": "10.900"})
+        assert r["ok"] is False and r["issues"] == ["duration: raw 10.000s, cooked 10.900s"]
+        r = self._check(_video_root(tmp_path), flat, {**self.BAR, "width": "1280"})
+        assert r["ok"] is False and r["issues"] == [
+            "geometry: cooked is 1280x1300, raw is 1920x1080 (same width and at least the raw height "
+            "expected); picture area not compared"]
+        assert r["picture_compared"] is False and r["frames"] == []
+
+    def test_overlay_mode_skips_the_picture_comparison(self, tmp_path):
+        np = _np()
         calls = []
-        monkeypatch.setattr(vb, "frame_gray", lambda *a: calls.append(a) or np.zeros((1080, 1920), np.uint8))
+        r = self._check(_video_root(tmp_path, cooked="video.cooked.mp4"),
+                        lambda *a: calls.append(a) or np.zeros((1080, 1920), np.uint8))
+        assert r["ok"] is True and r["mode"] == "overlay"
+        assert r["picture_compared"] is False and r["frames"] == [] and calls == []
+
+    def test_a_missing_video_is_one_issue_per_file(self, tmp_path):
+        vb = _load("subtitle", "verify_burn.py")
+        root = tmp_path / "v"
+        root.mkdir()
+        cooked = root / "cooked" / "video.cooked.mp4"
         r = vb.check(root, "video")
-        assert r["ok"] is True and r["mode"] == "overlay" and r["picture_compared"] is False and calls == []
+        assert r["ok"] is False
+        assert r["issues"] == [f"missing: {root / 'raw' / 'video.raw.mp4'}", f"missing: {cooked}"]
 
-    def test_cli_reports_burn_issues_under_content(self, tmp_path):
-        root = _video_root(tmp_path)
-        real = cook._import_stage_module
-
-        def loader(stage, script, modname):
-            if script == "verify_subs.py":
-                return type("S", (), {"check": staticmethod(lambda r, n, dub=False, video_seconds=None: {"ok": True, "issues": []})})()
-            if script == "verify_burn.py":
-                return type("B", (), {"check": staticmethod(lambda r, n, dub=False, samples=14: {"ok": not dub, "issues": ["x"] if dub else []})})()
-            return real(stage, script, modname)
-
-        mp = pytest.MonkeyPatch()
-        try:
-            mp.setattr(cook, "_import_stage_module", loader)
-            report, _code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content"])
-            assert "burn: x" not in report["issues"]
-            report, _code = _run_cook_cmd(["verify-shipment", str(root), "video", "--stage", "dub", "--content"])
-            assert "burn: x" in report["issues"]
-        finally:
-            mp.undo()
+    def test_numpy_absent_names_the_install(self, tmp_path, monkeypatch):
+        np = _np()
+        monkeypatch.setitem(sys.modules, "numpy", None)
+        with pytest.raises(ImportError, match=r"pip install video-cook\[review\]"):
+            self._check(_video_root(tmp_path), lambda p, t, w, h: np.zeros((h, w), np.uint8), self.BAR)
 
 
-def _strip_with_bands(np, Image, bands=((15, 40), (60, 90)), x=(100, 900)):
-    img = Image.new("L", (1120, 128), 0)
-    px = img.load()
+def _gray(np, bands=((15, 40), (60, 90)), x=(100, 900), height=128):
+    g = np.zeros((height, 1120), np.uint8)
     for y0, y1 in bands:
-        for y in range(y0, y1):
-            for x_ in range(x[0], x[1]):
-                px[x_, y] = 255
-    return img.convert("RGB")
+        g[y0:y1, x[0]:x[1]] = 255
+    return g
+
+
+def _strip(np, Image, bands=((15, 40), (60, 90)), x=(100, 900)):
+    return Image.fromarray(_gray(np, bands, x), mode="L").convert("RGB")
 
 
 class TestReviewSheets:
+    TWO = ["我反正已经睡不着觉了。", "I'm not sleepless anymore."]
+
     def _mod(self):
         pytest.importorskip("PIL")
-        return cook._import_stage_module("subtitle", "review_sheets.py", "cook_stages_review_sheets_t")
+        return _load("subtitle", "review_sheets.py")
 
-    def _two_lines(self):
-        return ["我反正已经睡不着觉了。", "I'm not sleepless anymore."]
+    def test_language_of_a_cue(self):
+        lang = self._mod().language
+        assert lang(["中。", "en."]) == "ZH+EN" and lang(["中。"]) == "ZH" and lang(["en"]) == "EN"
 
-    def test_layout_rules(self):
-        rs = self._mod()
-        ok = rs.layout_issue(self._two_lines(), [[15, 40], [60, 90]], (100, 900), True, 128)
-        assert ok is None
-        three = rs.layout_issue(self._two_lines(), [[15, 30], [32, 40], [60, 90]], (100, 900), True, 128)
-        assert three is None                         # English wrapped to two lines
-        four = rs.layout_issue(self._two_lines(), [[15, 30], [32, 40], [60, 75], [78, 90]], (100, 900), True, 128)
-        assert four and "4 ink bands" in four and "folded" in four
-        one = rs.layout_issue(self._two_lines(), [[60, 90]], (100, 900), False, 128)
-        assert one and "1 ink bands" in one and "did not render" in one
-        edge = rs.layout_issue(self._two_lines(), [[2, 40], [60, 90]], (100, 900), True, 128)
-        assert edge and "top edge" in edge
-        wide = rs.layout_issue(self._two_lines(), [[15, 40], [60, 90]], (10, 1100), True, 128)
-        assert wide and "margins" in wide
-        assert rs.layout_issue(self._two_lines(), [], None, False, 128) == "no ink on the bar"
-
-    def test_ink_bands_merge_runs_close_together(self):
+    def test_strip_layout_rules(self):
         np = _np()
-        rs = self._mod()
-        strip = np.zeros((128, 1120), np.uint8)
-        strip[15:25] = 255
-        strip[27:40] = 255          # two pixels gap: same text line
-        strip[60:90] = 255
-        bands, x_range, zh_slot = rs.ink_bands(strip)
-        assert bands == [[15, 39], [60, 89]] and x_range[0] == 0 and zh_slot is True
+        problem = self._mod().strip_problem
+        assert problem(self.TWO, _gray(np), 128) is None
+        assert problem(self.TWO, _gray(np, bands=((15, 30), (35, 40), (60, 90))), 128) is None   # English wrapped
+        four = problem(self.TWO, _gray(np, bands=((15, 30), (35, 40), (60, 70), (75, 90))), 128)
+        assert four == "4 ink bands for a two-line cue (four or more: the Chinese line folded; one: a layer did not render)"
+        assert problem(self.TWO, _gray(np, bands=((60, 90),)), 128).startswith("1 ink bands")
+        assert problem(["English only."], _gray(np, bands=((15, 30), (35, 45), (60, 90))), 128) == "3 ink bands for a one-line cue"
+        assert problem(self.TWO, _gray(np, bands=((50, 70), (90, 110))), 128) == "no ink in the Chinese line's slot"
+        assert problem(self.TWO, _gray(np, bands=((2, 30), (60, 90))), 128) == "ink 2 rows from the top edge"
+        assert problem(self.TWO, _gray(np, bands=((15, 40), (60, 119))), 128) == "ink 9 rows from the bottom edge"
+        assert problem(self.TWO, _gray(np, x=(10, 1100)), 128) == "ink spans 10..1099 of 1120 (margins 35..1084)"
+        assert problem(self.TWO, np.zeros((128, 1120), np.uint8), 128) == "no ink on the bar"
+        # rows at most MERGE_GAP apart are one text line
+        assert problem(self.TWO, _gray(np, bands=((15, 25), (27, 40), (60, 90))), 128) is None
 
-    def test_make_cuts_sheets_and_reports_layout(self, tmp_path, monkeypatch):
+    def test_margins_scale_with_the_strip_height(self):
+        np = _np()
+        g = np.zeros((256, 1120), np.uint8)   # a 220-px bar of a 4K frame gives a 256-px strip
+        g[14:80, 100:900] = 255               # 14 rows from the top: under TOP_MIN x 2
+        g[120:200, 100:900] = 255
+        assert self._mod().strip_problem(self.TWO, g, 256) == "ink 14 rows from the top edge"
+
+    def test_make_cuts_sheets_and_names_the_bad_strip(self, tmp_path, monkeypatch):
         np = _np()
         from PIL import Image
         rs = self._mod()
         root = _video_root(tmp_path)
-        srt = root / "subtitle" / "video.bilingual.srt"
-        _make_srt(srt, [(i + 1, f"00:00:{i * 2:02d},000 --> 00:00:{i * 2 + 2:02d},000", "中文。\nEnglish.") for i in range(12)])
+        _make_srt(root / "subtitle" / "video.bilingual.srt", [
+            (i + 1, f"00:00:{i * 2:02d},000 --> 00:00:{i * 2 + 2:02d},000", "中文。\nEnglish.") for i in range(12)])
         monkeypatch.setattr(rs, "video_geometry", lambda p: (1920, 1300))
-        strips = [_strip_with_bands(np, Image) for _ in range(11)] + [_strip_with_bands(np, Image, bands=((2, 30), (60, 90)))]
+        strips = [_strip(np, Image) for _ in range(11)] + [_strip(np, Image, bands=((2, 30), (60, 90)))]
         monkeypatch.setattr(rs, "bar_strip", lambda *a: strips.pop(0))
         r = rs.make(root, "video", out=tmp_path / "sheets")
-        assert r["ok"] is False and r["sheets"] == 2 and r["cues"] == 12
-        assert r["kinds"] == {"both": 12, "en_only": 0, "zh_only": 0}
-        assert r["issues"] == [{"cue": 12, "problem": "ink 2 rows from the top edge"}]
+        assert r["ok"] is False and r["issues"] == ["cue 12: ink 2 rows from the top edge"]
+        assert r["sheets"] == 2 and r["cues"] == 12 and r["kinds"] == {"ZH+EN": 12}
         assert sorted(p.name for p in (tmp_path / "sheets").glob("sheet_*.jpg")) == ["sheet_01.jpg", "sheet_02.jpg"]
 
     def test_cli_reports_missing_files(self, tmp_path):
         root = tmp_path / "v"
         root.mkdir()
         report, code = _run_cook_cmd(["verify-shipment", str(root), "video", "--sheets"])
-        assert code == 1 and report["content"]["sheets"]["missing"]
-
-    def test_cli_stub(self, tmp_path):
-        root = _video_root(tmp_path)
-        real = cook._import_stage_module
-
-        def loader(stage, script, modname):
-            if script == "review_sheets.py":
-                return type("R", (), {"make": staticmethod(lambda r, n, dub=False, out=None: {"ok": True, "sheets": 3, "issues": []})})()
-            if script == "verify_subs.py":
-                return type("S", (), {"check": staticmethod(lambda r, n, dub=False, video_seconds=None: {"ok": True, "issues": []})})()
-            if script == "verify_burn.py":
-                return type("B", (), {"check": staticmethod(lambda r, n, dub=False, samples=14: {"ok": True, "issues": []})})()
-            return real(stage, script, modname)
-
-        mp = pytest.MonkeyPatch()
-        try:
-            mp.setattr(cook, "_import_stage_module", loader)
-            report, _code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content", "--sheets", str(tmp_path / "o")])
-            assert report["content"]["sheets"]["sheets"] == 3 and report["content"]["subs"]["ok"] is True
-        finally:
-            mp.undo()
+        assert code == 1
+        assert all(i.startswith(("subs: missing: ", "burn: missing: ", "sheets: missing: ")) for i in report["issues"])
+        assert len(report["content"]["sheets"]["issues"]) == 2
 
 
-class TestVerifyPlacement:
-    def _root(self, tmp_path):
-        root = tmp_path / "v"
-        (root / "cooked").mkdir(parents=True)
-        (root / "cooked" / "video.dubbed.mp4").write_bytes(b"x")
-        _make_srt(root / "transcript" / "video.en.full.srt", [
-            (1, "00:00:00,000 --> 00:00:02,000", "one"), (2, "00:00:04,000 --> 00:00:06,000", "two"),
-            (3, "00:00:08,000 --> 00:00:10,000", "three")])
-        _make_translations(root / "transcript" / "translations_dub.txt", ["一。", "二。", "三。"])
-        return root
-
-    def test_measures_each_sampled_cue_from_its_own_start(self, tmp_path, monkeypatch):
-        np = _np()
-        vp = cook._import_stage_module("dub", "verify_placement.py", "cook_stages_dub_verify_placement_t")
-        root = self._root(tmp_path)
-        starts = {1: 0.05, 2: 0.50, 3: 0.20}      # first-word time inside each cut
-
-        class _W:
-            def __init__(self, s):
-                self.start = s
-                self.word = "一"
-
-        class _Seg:
-            def __init__(self, s):
-                self.words = [_W(s)]
-
-        class _Model:
-            def __init__(self, *a, **k):
-                pass
-
-            def transcribe(self, path, **k):
-                return [_Seg(starts[int(Path(path).stem[1:])])], None
-
-        import importlib.machinery
-        import types
-        sf = types.ModuleType("soundfile")
-        sf.read = lambda p, dtype=None: (np.zeros(16000 * 12, np.float32), 16000)
-        sf.write = lambda *a, **k: None
-        sf.__spec__ = importlib.machinery.ModuleSpec("soundfile", None)
-        fw = types.ModuleType("faster_whisper")
-        fw.WhisperModel = _Model
-        fw.__spec__ = importlib.machinery.ModuleSpec("faster_whisper", None)
-        monkeypatch.setitem(sys.modules, "soundfile", sf)
-        monkeypatch.setitem(sys.modules, "faster_whisper", fw)
-        monkeypatch.setattr(vp, "extract_audio", lambda video, dst: None)
-        r = vp.check(root, "video", 12.0, every=2, log=lambda m: None)
-        assert r["ok"] is True and r["checked"] == 2          # cues 1 and 3 (every 2nd)
-        starts[2] = 0.9
-        r = vp.check(root, "video", 12.0, every=2, cues=[2], log=lambda m: None)
-        assert r["ok"] is False and r["late"] == [{"cue": 2, "offset": 0.9}] and r["checked"] == 3
-
-    def test_cli_stub(self, tmp_path, monkeypatch):
-        root = self._root(tmp_path)
-        (root / "raw").mkdir()
-        (root / "raw" / "video.raw.mp4").write_bytes(b"x")
-
-        class _Stub:
-            def check(self, root, name, video_seconds, every, cues, model=None, log=None):
-                return {"ok": False, "late": [{"cue": 4, "offset": 0.5}], "silent": [], "low_similarity": [], "checked": 3}
-
-        monkeypatch.setattr(cook, "_import_stage_module", lambda *a: _Stub())
-        monkeypatch.setattr(cook, "_ffprobe_duration", lambda p: 12.0)
-        report, code = _run_cook_cmd(["dub", "verify", str(root), "video", "--placement"])
-        assert code == 1 and report["placement"]["late"][0]["cue"] == 4
-        assert any(i.startswith("placement:") for i in report["issues"])
-
-
-class TestInvalidate:
-    def test_drops_the_named_cues_take_and_chunks_only(self, tmp_path):
-        cf = cook._import_stage_module("dub", "check_fit.py", "cook_stages_dub_check_fit_t")
+class TestResynthDropsCachedTakes:
+    def _root(self, tmp_path) -> Path:
         root = tmp_path / "v"
         for rel in ("_segments/sent_0001.wav", "_segments/sent_0002.wav", "_segments_fitted/sent_0002.wav",
                     "_chunkcache/c0002_00.wav", "_chunkcache/c0002_01.wav", "_chunkcache/c0003_00.wav"):
             p = root / "dubbed" / "_full" / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(b"x")
-        assert cf.drop_takes(root, [2, 9]) == [2]
+        return root
+
+    def test_drops_the_named_cues_take_fitted_copy_and_chunks_only(self, tmp_path):
+        full_dub = cook._import_full_dub_module()
+        root = self._root(tmp_path)
+        assert full_dub.drop_takes(full_dub.paths(root, "video"), [2, 9]) == [2]
         full = root / "dubbed" / "_full"
         assert (full / "_segments" / "sent_0001.wav").is_file() and (full / "_chunkcache" / "c0003_00.wav").is_file()
         assert not (full / "_segments" / "sent_0002.wav").exists()
@@ -6278,11 +6398,42 @@ class TestInvalidate:
         assert not any((full / "_chunkcache").glob("c0002_*.wav"))
 
     def test_cli(self, tmp_path, monkeypatch):
-        root = tmp_path / "v"
-        p = root / "dubbed" / "_full" / "_segments" / "sent_0007.wav"
-        p.parent.mkdir(parents=True)
-        p.write_bytes(b"x")
+        root = self._root(tmp_path)
         launched = []
         monkeypatch.setattr(cook, "_run_dub_stage", lambda *a, **k: launched.append(a))
-        _run_cook_cmd(["dub", "synth", str(root), "video", "--resynth", "7"])
-        assert not p.exists() and launched and launched[0][0] == "synth"
+        _run_cook_cmd(["dub", "synth", str(root), "video", "--resynth", "2", "9"])
+        assert not (root / "dubbed" / "_full" / "_segments" / "sent_0002.wav").exists()
+        assert launched and launched[0][0] == "synth"
+
+
+class TestDubVerifyReferenceRule:
+    """`dub verify` asks for the reference clips synth used. A speakers run keeps
+    ref_<speaker>.wav per speaker and no ref.wav; the check used to demand
+    ref.wav from every run, so a speakers run could never pass."""
+
+    def _root(self, tmp_path, refs) -> Path:
+        root = tmp_path / "v"
+        for rel in ("dubbed/vocals.wav", "dubbed/no_vocals.wav", "dubbed/_full/dub.wav",
+                    "cooked/video.dubbed.mp4"):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+        if refs is not None:
+            _make_translations(root / "dubbed" / "_reference" / "speakers.txt", ["MATT", "MARIO", "MATT"])
+            for r in refs:
+                (root / "dubbed" / "_reference" / r).write_bytes(b"x")
+        return root
+
+    def test_a_speakers_run_is_checked_for_its_own_reference_clips(self, tmp_path):
+        report, code = _run_cook_cmd(["dub", "verify", str(self._root(tmp_path, ["ref_MATT.wav"])), "video"])
+        assert code == 1 and report["missing"] == ["dubbed/_reference/ref_MARIO.wav"]
+        root = self._root(tmp_path / "ok", ["ref_MATT.wav", "ref_MARIO.wav"])
+        report, code = _run_cook_cmd(["dub", "verify", str(root), "video"])
+        assert code == 0 and report["missing"] == []
+        assert sorted(report["present"]) == ["dub.wav", "dubbed/_reference/ref_MARIO.wav",
+                                             "dubbed/_reference/ref_MATT.wav", "dubbed_mp4",
+                                             "no_vocals.wav", "vocals.wav"]
+
+    def test_a_single_voice_run_needs_ref_wav(self, tmp_path):
+        report, code = _run_cook_cmd(["dub", "verify", str(self._root(tmp_path, None)), "video"])
+        assert code == 1 and report["missing"] == ["dubbed/_reference/ref.wav"]

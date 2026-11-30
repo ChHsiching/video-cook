@@ -65,7 +65,7 @@ INDEXTTS_DIR = os.environ.get("INDEXTTS_DIR", str(Path.home() / "Git" / "index-t
 
 # ---------- path derivation ----------
 
-def _paths(output_root: str | Path, name: str) -> dict:
+def paths(output_root: str | Path, name: str) -> dict:
     """Derive every path this pipeline needs from (output_root, name).
 
     Root is resolved to absolute so downstream ffmpeg calls work regardless of
@@ -193,7 +193,7 @@ EDGE_TRIM_FLOOR_S = 0.3        # never trim below this; an all-silent take is le
 # existed). The residual is cut to the window end with a short fade, the
 # broadcast-ducking shape; the cue is over budget and buried under the
 # next speaker anyway.
-FIT_TOL_S = 0.01               # over-window tolerance before fit acts
+FIT_TOL_S = 0.01               # a fitted take over its window by more than this is cut
 CUT_SLACK_S = 0.03             # cut target = window - slack; leaves a small silence margin
 CUT_FADE_S = 0.03              # fade-out length on the cut
 CUT_FLOOR_S = 0.10             # windows below slack+floor skip the cut; the placement gate flags them
@@ -277,7 +277,7 @@ def _edge_trim(wav: Path) -> None:
             # ffmpeg; the 2026-11 tag push died on exactly this path)
             log("  edge-trim skipped: ffmpeg not on PATH")
             return
-        if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 1000:
+        if r.returncode != 0 or not is_take(tmp):
             return
         trimmed = get_dur(tmp)
         # idempotence guard: replace only when the trim actually removed
@@ -347,6 +347,14 @@ def fit_factor(audio_dur, window):
 
 def clamp_factor(factor, lo=0.5, hi=2.0):
     return max(lo, min(hi, factor))
+
+
+FIT_SLACK = 1.001              # a factor up to this is left at its natural pace
+
+
+def needs_fit(audio_dur, window) -> bool:
+    """Whether the fit pass would atempo this take."""
+    return fit_factor(audio_dur, window) > FIT_SLACK
 
 
 def synth_bands(n_cues: int, n_bands: int) -> list[tuple[int, int]]:
@@ -420,7 +428,7 @@ def stage_synth(output_root, name: str, lo: int | None = None,
       marker is '[worker lo-hi] ALL DONE', deliberately NOT containing the
       supervisor's 'Stage 1 DONE' literal, so a poller on the supervisor log
       can never false-trigger off a worker's log."""
-    p = _paths(output_root, name)
+    p = paths(output_root, name)
     p["segments"].mkdir(parents=True, exist_ok=True)
 
     banded = lo is not None or hi is not None
@@ -451,11 +459,7 @@ def stage_synth(output_root, name: str, lo: int | None = None,
 
     speakers, refs = _load_synth_speakers(p, cues)
 
-    done = sum(
-        1 for gi, cue in work
-        if (p["segments"] / f"sent_{cue[0]:04d}.wav").exists()
-        and (p["segments"] / f"sent_{cue[0]:04d}.wav").stat().st_size > 1000
-    )
+    done = sum(1 for gi, cue in work if is_take(synth_take(p, cue[0])))
     if banded:
         log(f"  {label} cached: {done}/{len(work)}")
     else:
@@ -480,8 +484,8 @@ def stage_synth(output_root, name: str, lo: int | None = None,
     t_start = time.time()
     n_done = done
     for n, (gi, (idx, s, e, en, zh)) in enumerate(work):
-        out = p["segments"] / f"sent_{idx:04d}.wav"
-        if out.exists() and out.stat().st_size > 1000:
+        out = synth_take(p, idx)
+        if is_take(out):
             continue
         ref = refs[speakers[gi]] if speakers else p["ref_wav"]
         if len(zh) > CHUNK_ON:
@@ -525,6 +529,18 @@ _LOUDNORM_I = -18.0    # dub track loudness; NOT source-matched — a quiet sour
                        # master (screencast mics) must not drag the dub down to a whisper
 
 
+TRUNCATED_BYTES = 1000     # a take this small holds no spoken line
+
+
+def is_take(wav: Path) -> bool:
+    return wav.is_file() and wav.stat().st_size > TRUNCATED_BYTES
+
+
+def synth_take(p: dict, idx: int) -> Path:
+    """The cached synthesized wav of cue idx, before any fit pass."""
+    return p["segments"] / f"sent_{idx:04d}.wav"
+
+
 def take_path(p: dict, idx: int) -> Path:
     """Fitted-first take resolver: the wav THIS assembly consumes for cue
     idx — the fit sidecar's product when this assemble produced one, else
@@ -534,12 +550,32 @@ def take_path(p: dict, idx: int) -> Path:
     fitted = p["segments_fitted"] / f"sent_{idx:04d}.wav"
     if fitted.exists():
         return fitted
-    return p["segments"] / f"sent_{idx:04d}.wav"
+    return synth_take(p, idx)
+
+
+def drop_takes(p: dict, cues) -> list[int]:
+    """Delete the cached audio of the given cues so synth makes them again:
+    the synthesized take, its fitted copy and its chunk files. The cache is
+    keyed by cue number and blind to text, so a line edited after its take
+    exists keeps the old audio until this runs. Returns the cues that had audio."""
+    dropped = []
+    for idx in cues:
+        hit = False
+        for wav in (synth_take(p, idx), p["segments_fitted"] / f"sent_{idx:04d}.wav"):
+            if wav.is_file():
+                wav.unlink()
+                hit = True
+        for chunk in (p["work"] / "_chunkcache").glob(f"c{idx:04d}_*.wav"):
+            chunk.unlink()
+            hit = True
+        if hit:
+            dropped.append(idx)
+    return dropped
 
 
 def stage_assemble(output_root, name: str, keep_subs: bool = False,
                    no_retime: bool = False):
-    p = _paths(output_root, name)
+    p = paths(output_root, name)
     cues = load_cues(p["en_full_srt"], p["zh_dub_txt"])
     raw_dur = probe_dur(p["raw_mp4"])
     log(f"Stage 2 (assemble): identity timeline — {len(cues)} cues, video untouched ({raw_dur:.2f}s)")
@@ -571,14 +607,14 @@ def stage_assemble(output_root, name: str, keep_subs: bool = False,
     budget_misses = []
     durs = []
     for i, (idx, s, e, en, zh) in enumerate(cues):
-        wav = p["segments"] / f"sent_{idx:04d}.wav"  # cache: read-only here
-        if not wav.exists() or wav.stat().st_size <= 1000:
+        wav = synth_take(p, idx)
+        if not is_take(wav):
             log(f"  ERROR: missing/truncated {wav.name} — run the synth stage first")
             sys.exit(1)
         d = get_dur(wav)
         window = cue_window(cues, i, raw_dur)
         factor = fit_factor(d, window)
-        if factor <= 1.001:  # fits, or shorter: natural pace + pad (no stretch)
+        if not needs_fit(d, window):  # fits, or shorter: natural pace + pad (no stretch)
             durs.append(d)
             continue
         if factor > 1.5:
@@ -607,7 +643,7 @@ def stage_assemble(output_root, name: str, keep_subs: bool = False,
                              f"d={CUT_FADE_S}"),
                      "-t", f"{target:.3f}", "-c:a", "pcm_s16le", str(cut)],
                     capture_output=True, text=True)
-                if r.returncode == 0 and cut.exists() and cut.stat().st_size > 1000:
+                if r.returncode == 0 and is_take(cut):
                     cut.replace(fitted)
                     d = get_dur(fitted)
                     # pre_cut > window both when factor exceeded the atempo cap

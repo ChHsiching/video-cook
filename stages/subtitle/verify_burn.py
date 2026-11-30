@@ -1,4 +1,4 @@
-"""Burned-video check — `cook verify-shipment --content`.
+"""Burned-video check, the burn block of `cook verify-shipment --content`.
 
 A burn pads a black bar under the picture and draws the subtitles inside it.
 Three things can go wrong and none shows in the files' existence or size: the
@@ -14,7 +14,7 @@ In bottom-bar mode the picture area is the top `bar` rows fewer than the
 cooked height; in overlay mode the subtitles sit in the picture by design, so
 the picture comparison is skipped and only duration and frames are checked.
 
-FUNCTIONS ONLY — the CLI lives in cook. Needs numpy (pip install
+FUNCTIONS ONLY, the CLI lives in cook. Needs numpy (pip install
 video-cook[review]) and ffmpeg on PATH.
 """
 from __future__ import annotations
@@ -33,6 +33,15 @@ DURATION_TOL_S = 0.5
 DEFAULT_SAMPLES = 14
 
 
+def burned_video(root: Path, name: str, dub: bool = False) -> Path:
+    """The video a release ships: the dubbed one, or the bar burn when both a
+    bar and an overlay burn exist."""
+    if dub:
+        return root / "cooked" / f"{name}.dubbed.mp4"
+    bar = root / "cooked" / f"{name}.cooked.bar.mp4"
+    return bar if bar.is_file() else root / "cooked" / f"{name}.cooked.mp4"
+
+
 def _probe(path: Path) -> dict:
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                         "stream=width,height,nb_frames,r_frame_rate:format=duration",
@@ -42,9 +51,17 @@ def _probe(path: Path) -> dict:
     return dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
 
 
+def _numpy():
+    try:
+        import numpy
+    except ImportError as e:
+        raise ImportError("numpy is not installed; pip install video-cook[review]") from e
+    return numpy
+
+
 def frame_gray(path: Path, t: float, w: int, h: int):
     """One grayscale frame at t as a (h, w) uint8 array."""
-    import numpy as np
+    np = _numpy()
     r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", str(path), "-frames:v", "1",
                         "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True)
     if len(r.stdout) != w * h:
@@ -52,13 +69,13 @@ def frame_gray(path: Path, t: float, w: int, h: int):
     return np.frombuffer(r.stdout, np.uint8).reshape(h, w)
 
 
-def sample_times(duration: float, n: int = DEFAULT_SAMPLES) -> list[float]:
-    """n instants spread over the video (its midpoints of n equal spans)."""
+def _sample_times(duration: float, n: int) -> list[float]:
+    """n instants spread over the video (the midpoints of n equal spans)."""
     return [round((k + 0.5) * duration / n, 3) for k in range(n)]
 
 
-def compare_picture(raw_frame, cooked_frame, picture_h: int) -> dict:
-    import numpy as np
+def _picture_diff(raw_frame, cooked_frame, picture_h: int) -> dict:
+    np = _numpy()
     d = np.abs(raw_frame.astype(int) - cooked_frame[:picture_h, :].astype(int))
     mean = float(d.mean())
     strong = int((d > STRONG_DIFF).sum())
@@ -66,24 +83,14 @@ def compare_picture(raw_frame, cooked_frame, picture_h: int) -> dict:
             "ok": mean < MEAN_MAX and strong <= d.size // STRONG_SHARE}
 
 
-def bar_ink(cooked_frame, picture_h: int) -> int:
-    """Bright pixels in the bar (subtitle ink); zero on a frame with no cue."""
-    return int((cooked_frame[picture_h:, :] > 128).sum())
-
-
 def check(root: Path, name: str, dub: bool = False, samples: int = DEFAULT_SAMPLES) -> dict:
     """Compare the burned video with the raw. `issues` is empty when clean."""
-    import numpy as np  # noqa: F401 — the optional dependency, fail early with a clear message
-
     raw = root / "raw" / f"{name}.raw.mp4"
-    if dub:
-        cooked = root / "cooked" / f"{name}.dubbed.mp4"
-    else:
-        bar_mp4 = root / "cooked" / f"{name}.cooked.bar.mp4"
-        cooked = bar_mp4 if bar_mp4.is_file() else root / "cooked" / f"{name}.cooked.mp4"
+    cooked = burned_video(root, name, dub)
     missing = [str(p) for p in (raw, cooked) if not p.is_file()]
     if missing:
-        return {"ok": False, "mode": "dub" if dub else "bilingual", "missing": missing, "issues": [], "frames": []}
+        return {"ok": False, "mode": "dub" if dub else "bilingual", "picture_compared": False,
+                "frames": [], "issues": [f"missing: {m}" for m in missing]}
 
     pr, pc = _probe(raw), _probe(cooked)
     issues: list[str] = []
@@ -91,7 +98,8 @@ def check(root: Path, name: str, dub: bool = False, samples: int = DEFAULT_SAMPL
     rw, rh = int(pr["width"]), int(pr["height"])
     bar = h - rh
     if w != rw or bar < 0:
-        issues.append(f"geometry: cooked is {w}x{h}, raw is {rw}x{rh} (same width and at least the raw height expected)")
+        issues.append(f"geometry: cooked is {w}x{h}, raw is {rw}x{rh} (same width and at least "
+                      f"the raw height expected); picture area not compared")
     dr, dc = float(pr["duration"]), float(pc["duration"])
     if abs(dc - dr) > DURATION_TOL_S:
         issues.append(f"duration: raw {dr:.3f}s, cooked {dc:.3f}s")
@@ -102,18 +110,14 @@ def check(root: Path, name: str, dub: bool = False, samples: int = DEFAULT_SAMPL
         issues.append(f"frame rate: raw {pr.get('r_frame_rate')}, cooked {pc.get('r_frame_rate')}")
 
     frames = []
-    for t in sample_times(dr, samples):
-        row = {"t": t}
-        if bar > 0 and w == rw and bar >= 0:
-            c = frame_gray(cooked, t, w, h)
-            a = frame_gray(raw, t, rw, rh)
-            cmp = compare_picture(a, c, rh)
-            row.update(cmp)
-            row["bar_ink"] = bar_ink(c, rh)
-            if not cmp["ok"]:
-                issues.append(f"picture differs from raw at {t}s: mean {cmp['mean']}, {cmp['strong']} pixels over {STRONG_DIFF}")
-        frames.append(row)
+    if bar > 0 and w == rw:
+        for t in _sample_times(dr, samples):
+            diff = _picture_diff(frame_gray(raw, t, rw, rh), frame_gray(cooked, t, w, h), rh)
+            frames.append({"t": t, **diff})
+            if not diff["ok"]:
+                issues.append(f"picture differs from raw at {t}s: mean {diff['mean']}, "
+                              f"{diff['strong']} pixels over {STRONG_DIFF}")
     return {"ok": not issues, "mode": "dub" if dub else ("bottom-bar" if bar > 0 else "overlay"),
-            "picture_compared": bar > 0, "width": w, "height": h, "bar_px": bar,
+            "picture_compared": bool(frames), "width": w, "height": h, "bar_px": bar,
             "duration": {"raw": round(dr, 3), "cooked": round(dc, 3)},
             "frames": frames, "issues": issues}

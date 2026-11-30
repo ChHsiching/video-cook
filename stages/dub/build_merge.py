@@ -4,7 +4,7 @@ IndexTTS2 renders standalone short lines (<=8 syllables) at narration pace
 (~2.6 syll/s vs ~4.3 normal) regardless of the reference clip. Merging short
 cues with neighbours into 9-24-syllable groups puts them in the model's
 normal-pace band. Merged groups are re-synthesized as ONE audio unit (never
-split back — the subtitle pipeline re-splits for display automatically).
+split back, the subtitle pipeline re-splits for display automatically).
 
 IMPORTANT: merged groups must be synthesized with the SAME reference clip as
 the reused audio, or the voice changes timbre mid-video. When
@@ -27,23 +27,22 @@ copies reusable v1 audio into dubbed/_full/_segments at the new indices
 transcript/merge_map.txt (new cue <- original line indices).
 """
 import argparse
-import re
+import importlib.util
 import shutil
 from pathlib import Path
 
 
-def syllables(line: str) -> int:
-    syl = len(re.findall(r"[\u4e00-\u9fff]", line))
-    for w in re.findall(r"[A-Za-z]+", line):
-        syl += max(1, len(re.findall(r"[aeiouAEIOU]+", w)))
-    return syl
+def _stage(stage: str, script: str):
+    """A module shipped under stages/, loaded by file path as cook loads stages."""
+    path = Path(__file__).resolve().parent.parent / stage / script
+    spec = importlib.util.spec_from_file_location(f"cook_stages_{stage}_{script[:-3]}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def fmt_ts(t: float) -> str:
-    h, rem = divmod(t, 3600)
-    m, s = divmod(rem, 60)
-    ts = "%02d:%02d:%06.3f" % (h, m, s)
-    return ts.replace(".", ",")
+subtitles = _stage("subtitle", "subtitles.py")
+syllables = _stage("dub", "length_gate.py").syllables
 
 
 def read_speakers(root: Path, n_cues: int, log=print):
@@ -54,7 +53,7 @@ def read_speakers(root: Path, n_cues: int, log=print):
         return None
     labels = [l.strip() for l in spk_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     if len(labels) != n_cues:
-        log("NOTE: speakers.txt has %d labels for %d cues — ignored, merges may cross speakers"
+        log("NOTE: speakers.txt has %d labels for %d cues; ignored, merges may cross speakers"
             % (len(labels), n_cues))
         return None
     return labels
@@ -96,21 +95,12 @@ def run(root: Path, name: str, max_gap: float = 1.5, band_max: int = 24, log=pri
     seg = root / "dubbed" / "_full" / "_segments"
     orig = root / "dubbed" / "_full" / "_segments_orig"
 
-    cues = []
-    for b in re.split(r"\n\s*\n", en_path.read_text(encoding="utf-8").strip()):
-        lines = b.splitlines()
-        if len(lines) < 3:
-            continue
-        m = re.match(r"(\d+):(\d+):(\d+)[,.](\d{1,4}) --> (\d+):(\d+):(\d+)[,.](\d{1,4})", lines[1].strip())
-        if not m:
-            raise ValueError("%s: cue %s has a malformed timing line: %r" % (en_path.name, lines[0], lines[1]))
-        g = list(map(int, m.groups()))
-        cues.append({"start": g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 10 ** len(m.group(4)),
-                     "end": g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 10 ** len(m.group(8)),
-                     "en": " ".join(l.strip() for l in lines[2:]),
-                     "idx": int(lines[0])})
+    cues = [{"idx": idx, "start": start, "end": end, "en": " ".join(l.strip() for l in lines)}
+            for idx, (start, end, lines) in enumerate(subtitles.read_srt(en_path), 1)]
     zh_lines = [l for l in zh_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    assert len(cues) == len(zh_lines), (len(cues), len(zh_lines))
+    if len(cues) != len(zh_lines):
+        raise ValueError("%s has %d cues but translations_dub.txt has %d lines"
+                         % (en_path.name, len(cues), len(zh_lines)))
     for c, z in zip(cues, zh_lines):
         c["zh"] = z
         c["syl"] = syllables(z)
@@ -133,7 +123,8 @@ def run(root: Path, name: str, max_gap: float = 1.5, band_max: int = 24, log=pri
         first, last = cues[g[0]], cues[g[-1]]
         en_text = " ".join(cues[j]["en"] for j in g)
         zh_text = "".join(cues[j]["zh"] for j in g)
-        en_out += [str(k), "%s --> %s" % (fmt_ts(first["start"]), fmt_ts(last["end"])), en_text, ""]
+        en_out += [str(k), "%s --> %s" % (subtitles.fmt_ts(first["start"]), subtitles.fmt_ts(last["end"])),
+                   en_text, ""]
         zh_out.append(zh_text)
     en_path.write_text("\n".join(en_out), encoding="utf-8")
     zh_path.write_text("\n".join(zh_out) + "\n", encoding="utf-8")
@@ -146,17 +137,16 @@ def run(root: Path, name: str, max_gap: float = 1.5, band_max: int = 24, log=pri
         spk_path.write_text("\n".join(speakers[g[0]] for g in groups) + "\n", encoding="utf-8")
         log("speakers.txt rewritten to %d groups" % len(groups))
 
-    # Nothing else creates _segments_orig — if it's absent and the current
-    # cache has wavs, THIS is the moment to snapshot them: the indices are
-    # about to be renumbered, and without the snapshot the solo groups'
-    # audio is unrecoverable (synth would re-synthesize everything, or
-    # worse: a stale cache at the new indices silently mismatches).
+    # Nothing else creates _segments_orig. If it is absent and the current
+    # cache has wavs, this is the moment to snapshot them: the indices are
+    # about to be renumbered, and without the snapshot the solo groups' audio
+    # is unrecoverable.
     if not orig.exists() and any(seg.glob("sent_*.wav")):
         shutil.copytree(seg, orig)
         log("snapshotted existing audio cache -> %s" % orig.name)
 
     if not orig.exists():
-        log("NOTE: no reusable audio found — nothing to pre-populate; "
+        log("NOTE: no reusable audio found, nothing to pre-populate; "
             "cook dub synth will synthesize every group")
         return {"groups": len(groups), "merged_groups": len(multi), "copied": 0}
 
