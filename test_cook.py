@@ -5869,7 +5869,8 @@ class TestVerifyShipmentContentOptions:
         assert set(report["content"]) == {"subs", "burn"}
         report, code = _run_cook_cmd(["verify-shipment", str(root), "video", "--content"])
         assert code == 1
-        assert {"README.md", "cooked\\cover.jpg", "cooked\\video.upload.md"} <= set(report["missing"])
+        expected = {str(Path(p)) for p in ("README.md", "cooked/cover.jpg", "cooked/video.upload.md")}
+        assert expected <= set(report["missing"])
 
     def test_each_blocks_findings_join_the_issue_list_under_its_name(self, tmp_path, monkeypatch):
         root = self._subtitles_only(tmp_path)
@@ -6190,7 +6191,7 @@ class TestVerifyShipmentDubStageAndExtras:
         assert report["ok"] is True and len(report["present"]) == 3
         (root / "cloud-srt" / "zh.dub.srt").unlink()
         report = helper._run(root, stage="dub")
-        assert report["ok"] is False and report["missing"] == ["cloud-srt\\zh.dub.srt"]
+        assert report["ok"] is False and report["missing"] == [str(Path("cloud-srt") / "zh.dub.srt")]
 
     def test_extra_video_in_cooked_is_an_issue(self, tmp_path):
         root, helper = self._full(tmp_path)
@@ -6392,8 +6393,8 @@ class TestVerifyBurn:
         import os
         os.utime(srt, (video.stat().st_mtime + 60,) * 2)
         r = self._check(root, cooked_probe=self.BAR)
-        assert r["issues"] == [f"stale burn: subtitle\\video.bilingual.srt was modified after "
-                              f"video.cooked.bar.mp4. Burn again"]
+        stale = Path("subtitle") / "video.bilingual.srt"
+        assert r["issues"] == [f"stale burn: {stale} was modified after video.cooked.bar.mp4. Burn again"]
 
     def test_a_missing_file_is_one_issue_per_file(self, tmp_path):
         vb = _load("subtitle", "verify_burn.py")
