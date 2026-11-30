@@ -1941,7 +1941,7 @@ def cmd_verify_shipment(args: argparse.Namespace) -> None:
                           + ". Move superseded burns out of cooked/")
 
     content: dict[str, Any] = {}
-    if args.text_only or args.content or args.sheets is not None:
+    if args.text_only or args.content:
         dub = args.stage == "dub"
         load = _import_stage_module
         raw_mp4 = _raw(root, name, ".raw.mp4")
@@ -1952,12 +1952,8 @@ def cmd_verify_shipment(args: argparse.Namespace) -> None:
         if not args.text_only:
             content["burn"] = _run_check(
                 load("subtitle", "verify_burn.py", "cook_stages_verify_burn").check, root, name, dub=dub)
-            if args.sheets is not None:
-                rs = load("subtitle", "review_sheets.py", "cook_stages_review_sheets")
-                out = Path(args.sheets).resolve() if isinstance(args.sheets, str) else None
-                content["sheets"] = _run_check(rs.make, root, name, dub=dub, out=out)
-        for key, rep in content.items():
-            _fold_check(key, rep, issues)
+        for key, report in content.items():
+            _fold_check(key, report, issues)
     report = {
         "ok": not missing and not issues,
         "output_root": str(root),
@@ -2284,12 +2280,14 @@ def cmd_dub_assemble(args: argparse.Namespace) -> None:
     same way with an explicit warning. The JSON result carries
     retime: "applied" | "degraded" | "skipped".
 
-    --keep-subs skips the subtitle regeneration and reuses the files already
-    in dubbed/_full/ — the recovery path after a post-burn quality-gate fix
-    (dubbing SKILL.md Step 5) edited dubbing.bilingual.srt or the merged
-    SRTs by hand (regenerating would wipe those edits). The ASS is still
-    rebuilt from the on-disk bilingual SRT, and retime never runs (its
-    rewrite would wipe the hand edits too).
+    --subs-only stops after the subtitle files are written and burns nothing:
+    the review of the dub subtitles reads them before the encode.
+    --keep-subs then skips the subtitle regeneration and encodes the files
+    in dubbed/_full/ as they are. It is also the recovery path after a review
+    edited dubbing.bilingual.srt or the merged SRTs by hand (regenerating
+    would wipe those edits). The ASS is still rebuilt from the on-disk
+    bilingual SRT, and retime never runs (its rewrite would wipe the hand
+    edits too).
 
     No version probe: the flag is honored by the package-internal
     stages/dub/full_dub.py, which ships with this cook and cannot be an
@@ -2300,6 +2298,8 @@ def cmd_dub_assemble(args: argparse.Namespace) -> None:
         extra.append("--keep-subs")
     if no_retime:
         extra.append("--no-retime")
+    if getattr(args, "subs_only", False):
+        extra.append("--subs-only")
     _run_dub_stage("assemble", args.output_root, args.name,
                    python=getattr(args, "python", None),
                    detach=getattr(args, "detach", False),
@@ -3244,11 +3244,9 @@ def build_parser() -> argparse.ArgumentParser:
     pvs.add_argument("name")
     pvs.add_argument("--stage", choices=[*DEFAULT_STAGES, "dub"])
     pvs.add_argument("--content", action="store_true",
-                    help="also reconcile the subtitle text with its sources and compare "
-                         "the picture area of the burned video with the raw")
-    pvs.add_argument("--sheets", nargs="?", const=True, default=None, metavar="DIR",
-                    help="also cut the review contact sheets (default <output-root>/_review/) "
-                         "and check every strip's layout")
+                    help="also reconcile the subtitle text and the ASS with their sources, compare "
+                         "the burned video with the raw (duration, frames, picture area) and check "
+                         "the layout of every cue's bar strip")
     pvs.add_argument("--text-only", action="store_true",
                     help="run the subtitle text check alone: no file list, no burned "
                          "video. For the text read that starts while an encode runs")
@@ -3383,6 +3381,9 @@ def build_parser() -> argparse.ArgumentParser:
                                    "re-timed, auto-retime ON by default) -> "
                                    "cooked/<name>.dubbed.mp4")
     _add_dub_common(pdas, with_detach=True)
+    pdas.add_argument("--subs-only", dest="subs_only", action="store_true",
+                     help="write dub.wav and the subtitle files, then stop before the encode. "
+                          "The review of the dub subtitles runs here; --keep-subs encodes after it")
     pdas.add_argument("--keep-subs", dest="keep_subs", action="store_true",
                       help="Skip subtitle regeneration and reuse the files in "
                            "dubbed/_full/ (recovery after editing them by hand); "

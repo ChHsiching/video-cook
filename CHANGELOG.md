@@ -20,26 +20,28 @@ Subtitle-stage fixes and pre-gate checks (2026-11 Pi creators run reflux):
 - **subtitles: merge-short dedups exact repeats only.** A short cue whose
   text was a substring of its neighbour was dropped as a repeat, for example
   a spoken "对。" after a line containing 对.
-- **verify-shipment --text-only, --content, --sheets**: three content options.
-  Every check block reports `ok` and `issues`, a list of strings that name the
-  cue or file, and the command lists each finding under its block's name.
-  `--text-only` reconciles the subtitle text with its sources and checks
-  nothing else. It needs no burned video, so it runs before a burn and while
-  an encode is still running. `--content` adds a comparison of the burned
-  video with the raw: its duration, its frame count, and the picture area at
-  instants spread over the video. `--sheets` also cuts one frame per cue into
-  review contact sheets under `<root>/_review/` and checks the layout of every
-  strip. The text check fails on a source line lost in merge-short, a merged
-  cue out of order in the bilingual stream, a malformed timing line, a
-  four-digit timestamp, a Chinese cue that strands a particle or a connective
-  without its object, a true duplicate cue, a line over the width ceiling, a
-  cue that ends before it starts, a cue that overlaps the previous cue, a cue
-  that runs past the video's end, or a cloud-srt copy that differs from the
-  merged file. Other mid-line cuts are listed under `midline_cuts` without
+- **verify-shipment --text-only, --content**: two content options. Every
+  check block reports `ok` and `issues`, a list of strings that name the cue
+  or file, and the command lists each finding under its block's name.
+  `--text-only` reconciles the subtitle text, and the ASS, with the sources.
+  It needs no burned video, so it runs before a burn. The text check fails on
+  a source line lost in merge-short, a merged cue out of order in the
+  bilingual stream, a malformed timing line, a four-digit timestamp, a Chinese
+  cue that strands a particle or a connective without its object, a true
+  duplicate cue, a cue with two lines of one language, a line over the width
+  ceiling, a cue that ends before it starts, a cue that overlaps the previous
+  cue, a cue that runs past the video's end, a cloud-srt copy that differs
+  from the merged file, or an ASS line whose text or start differs from the
+  bilingual SRT's. Other mid-line cuts are listed under `midline_cuts` without
   failing. A cue that ends on 对, 和, 给 or 让 does not count as a dangling
-  connective, because those four often close a clause as a verb. Each of these
-  checks used to be a hand-run procedure. A reviewer that extracted its own
-  frames once spent 4 million tokens on one gate.
+  connective, because those four often close a clause as a verb. `--content`
+  adds the burned video against the raw: its duration, its frame count, the
+  picture area at instants spread over the video, the layout of every cue's
+  bar strip, and that no subtitle input changed after the burn. Each of these
+  checks used to be a hand-run procedure.
+- **dub assemble --subs-only**: new flag. The stage writes `dub.wav` and the
+  subtitle files and stops before the encode, so the dub subtitles are
+  reviewed before anything is burned. `--keep-subs` encodes them after.
 - **dub verify-takes**: new command with two blocks. The `fit` block asks the
   assembler's own rule for every cached take: the window, which runs from the
   cue start to the next cue's start, and the factor above which the fit pass

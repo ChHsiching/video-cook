@@ -28,7 +28,7 @@ dependencies = []
 #   pip install video-cook[transcribe]  # for cook transcribe
 #   pip install video-cook[subtitle]    # for cook subtitles (word-boundary cutting)
 #   pip install video-cook[dub]         # for cook dub measure-rate (energy VAD)
-#   pip install video-cook[review]      # for cook verify-shipment --content / --sheets
+#   pip install video-cook[review]      # for cook verify-shipment --content and dub verify --placement
 #   pip install video-cook[all]         # everything
 download = ["yt-dlp>=2026.3.3"]
 transcribe = ["whisperx>=3.8.0"]
@@ -40,11 +40,11 @@ subtitle = ["jieba>=0.42"]
 # numpy does the per-block RMS. Optional: without them the command dies
 # with a pip install hint.
 dub = ["numpy", "soundfile"]
-# The burned-video checks: numpy compares frames and reads ink rows, Pillow
-# builds the review contact sheets.
-review = ["numpy", "Pillow"]
-all = ["yt-dlp>=2026.3.3", "whisperx>=3.8.0", "jieba>=0.42", "numpy", "soundfile", "Pillow"]
-dev = ["pytest>=7", "numpy", "soundfile", "jieba>=0.42", "Pillow"]
+# The burned-video checks: numpy compares frames and reads the ink rows of
+# every cue's bar strip; dub verify --placement reads the dub track's levels.
+review = ["numpy"]
+all = ["yt-dlp>=2026.3.3", "whisperx>=3.8.0", "jieba>=0.42", "numpy", "soundfile"]
+dev = ["pytest>=7", "numpy", "soundfile", "jieba>=0.42"]
 
 [project.scripts]
 cook = "cook:main"

@@ -574,7 +574,10 @@ def drop_takes(p: dict, cues) -> list[int]:
 
 
 def stage_assemble(output_root, name: str, keep_subs: bool = False,
-                   no_retime: bool = False):
+                   no_retime: bool = False, subs_only: bool = False):
+    """subs_only stops after the subtitle files are written (step 2e), before
+    the encode: the review of the dub subtitles reads them before anything is
+    burned, and `--keep-subs` then encodes them."""
     p = paths(output_root, name)
     cues = load_cues(p["en_full_srt"], p["zh_dub_txt"])
     raw_dur = probe_dur(p["raw_mp4"])
@@ -829,6 +832,9 @@ def stage_assemble(output_root, name: str, keep_subs: bool = False,
     p["cloud_srt"].parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(merged_srt, p["cloud_srt"])
     shutil.copyfile(en_merged_srt, p["cloud_srt_en"])
+    if subs_only:
+        log("Stage 2 DONE (subtitles only, no encode)")
+        return
 
     # 2f. Encode — raw video stream untouched (identity), pad the bar, burn the
     #     ASS, mix the dub (+ no_vocals bed only when the source really has
@@ -952,8 +958,9 @@ def _cli_main(argv: list[str]) -> None:
 
     keep_subs = "--keep-subs" in rest
     no_retime = "--no-retime" in rest
-    if (keep_subs or no_retime) and cmd != "assemble":
-        print("--keep-subs/--no-retime apply to the assemble stage only")
+    subs_only = "--subs-only" in rest
+    if (keep_subs or no_retime or subs_only) and cmd != "assemble":
+        print("--keep-subs/--no-retime/--subs-only apply to the assemble stage only")
         sys.exit(1)
 
     if cmd == "synth-worker":
@@ -980,7 +987,7 @@ def _cli_main(argv: list[str]) -> None:
     elif cmd in _STAGES:
         if cmd == "assemble":
             stage_assemble(output_root, name, keep_subs=keep_subs,
-                           no_retime=no_retime)
+                           no_retime=no_retime, subs_only=subs_only)
         elif rest:
             # `synth` accepts no flags (pre-existing contract, kept frozen:
             # the supervisor argv cook builds must never grow band flags)

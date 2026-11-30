@@ -10,9 +10,11 @@ SRT reader and proves the text survived:
                 of its own layer (layer by content: a line holding CJK is ZH)
   shape         no cue cut off mid-word (a merged cue ending on a bare Han
                 character where its source line goes on); no cue whose lines
-                all repeat the previous cue; width ceilings; a monotonic
-                timeline inside the video; cloud-srt copies equal to the
-                merged files
+                all repeat the previous cue; at most one line per language in
+                a cue; width ceilings; a monotonic timeline inside the video;
+                cloud-srt copies equal to the merged files
+  ass           the burned subtitle file carries, on each layer, the bilingual
+                SRT's lines of that language, in order, at the same starts
 
 FUNCTIONS ONLY, the CLI lives in cook, which loads this module in-process
 (standard library alone).
@@ -42,6 +44,7 @@ subtitles = _stage("subtitle", "subtitles.py")
 _OPENERS = "的了着过吗呢吧啊呀嘛哦啦"
 _DANGLERS = "把被使向往从靠为比跟将由连替或与但而来去"
 _PUNCT = "，。！？、；：…"
+_TAGS = re.compile(r"\{[^}]*\}")
 # A dangling connective mirrors the speech when the speaker paused there: the
 # cue ending on it stays a listed cut, not a failure.
 PAUSE_S = 1.0
@@ -93,6 +96,60 @@ def product_paths(root: Path, name: str, dub: bool = False) -> dict[str, Path]:
     }
 
 
+def ass_paths(root: Path, name: str, dub: bool = False) -> list[Path]:
+    """Every ASS file of the release that exists on disk, overlay or bar."""
+    if dub:
+        return [root / "dubbed" / "_full" / "burn.ass"]
+    s = root / "subtitle"
+    return [p for p in (s / f"{name}.bilingual.bar.ass", s / f"{name}.bilingual.ass") if p.is_file()]
+
+
+def read_ass(path: Path) -> list[tuple[str, float, str]]:
+    """(style, start, text) per Dialogue line, override tags stripped. The
+    fraction of a second is read as libass reads it: every digit after the
+    dot at ten milliseconds each, so `.100` is one second."""
+    out = []
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.startswith("Dialogue:"):
+            continue
+        fields = line[len("Dialogue:"):].split(",", 9)
+        if len(fields) < 10:
+            raise ValueError(f"{path.name}: malformed Dialogue line: {line[:40]!r}")
+        h, m, rest = fields[1].strip().split(":")
+        sec, _, frac = rest.partition(".")
+        start = int(h) * 3600 + int(m) * 60 + int(sec) + int(frac or 0) / 100
+        text = _TAGS.sub("", fields[9]).replace("\\N", " ").replace("\\n", " ").replace("\\h", " ")
+        out.append((fields[3].strip(), start, " ".join(text.split())))
+    return out
+
+
+def ass_issues(path: Path, bi) -> list[str]:
+    """The burned subtitle file against the bilingual SRT, layer by layer, at
+    the same starts. A cue's lines reach the layers the way the generator
+    places them: a two-line cue by position (first ZH, second EN), a one-line
+    cue by content; `layers` in check() holds the SRT to that shape."""
+    issues = []
+    spoken = [d for d in read_ass(path) if d[2]]
+    placed = [(start, *_placed(lines)) for start, _end, lines in bi]
+    for style, k in (("ZH", 0), ("EN", 1)):
+        want = [(s, t) for s, *pair in placed for t in [pair[k]] if t]
+        got = [(start, text) for st, start, text in spoken if st == style]
+        if len(got) != len(want):
+            issues.append(f"ass: {path.name} has {len(got)} {style} lines, the bilingual SRT has {len(want)}")
+        for k, ((ws, wt), (gs, gt)) in enumerate(zip(want, got), 1):
+            if wt != gt or abs(ws - gs) > 0.011:
+                issues.append(f"ass: {path.name} {style} line {k}: {gt[:30]!r} at {gs:.2f}s is not "
+                              f"the SRT's {wt[:30]!r} at {ws:.2f}s")
+    return issues[:10]
+
+
+def _placed(lines: list[str]) -> tuple[str, str]:
+    """(ZH text, EN text) as the generator places a cue's lines."""
+    if len(lines) == 1:
+        return (lines[0], "") if subtitles.has_cjk(lines[0]) else ("", lines[0])
+    return (lines[0], lines[1] if len(lines) > 1 else "")
+
+
 def _first_diffs(a: str, b: str, label: str) -> list[str]:
     out = []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
@@ -121,7 +178,11 @@ def check(root: Path, name: str, dub: bool = False, video_seconds: float | None 
     finding, each opening with its check's name; `midline_cuts` lists the
     Chinese cues cut inside a source line where no rule fires."""
     paths = product_paths(root, name, dub)
+    ass = ass_paths(root, name, dub)
     missing = [str(p) for p in paths.values() if not p.is_file()]
+    if not ass:
+        missing.append(str(root / "dubbed" / "_full" / "burn.ass" if dub
+                           else root / "subtitle" / f"{name}.bilingual.bar.ass"))
     if missing:
         return {"ok": False, "mode": "dub" if dub else "bilingual", "cues": {},
                 "midline_cuts": [], "issues": [f"missing: {m}" for m in missing]}
@@ -181,6 +242,15 @@ def check(root: Path, name: str, dub: bool = False, video_seconds: float | None 
                     midline.append(n)
             if at_line_end:
                 si, acc = si + 1, ""
+
+    for n, (_, _, lines) in enumerate(bi, 1):
+        zh, en = _placed(lines)
+        if (len(lines) > 2 or (len(lines) == 2 and not (subtitles.has_cjk(zh) and not subtitles.has_cjk(en)))
+                or subtitles.has_cjk(en)):
+            issues.append(f"layers: bilingual cue {n} does not read Chinese first, English second: "
+                          f"{[l[:20] for l in lines]}")
+    for path in ass:
+        issues += ass_issues(path, bi)
 
     for n in range(1, len(bi)):
         if bi[n][2] == bi[n - 1][2]:
