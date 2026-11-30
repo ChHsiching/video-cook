@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.4 (2026-11-30)
 
 Subtitle-stage fixes and pre-gate checks (2026-11 Pi creators run reflux):
 
